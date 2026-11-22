@@ -89,8 +89,13 @@ pub struct Playout {
 }
 
 impl Playout {
-    pub(crate) fn set_delays(&mut self, timing: crate::ffi::JitterTimingMs) -> Result<(), MediaError> {
-        self.jitter.set_delays(timing.delays()).map_err(MediaError::Jitter)
+    pub(crate) fn set_delays(
+        &mut self,
+        timing: crate::ffi::JitterTimingMs,
+    ) -> Result<(), MediaError> {
+        self.jitter
+            .set_delays(timing.delays())
+            .map_err(MediaError::Jitter)
     }
     /// Copy published concealment provenance on the sole playout owner.
     pub fn concealment(&self) -> Concealment {
@@ -133,10 +138,12 @@ impl Playout {
             return Err(MediaError::Invalid);
         }
         let jitter = match timing {
-            Some(tuple) => unsafe { Jitter::with_delays(descriptor, 8000, 160, MAX_PAYLOAD + 1, tuple.delays()) },
+            Some(tuple) => unsafe {
+                Jitter::with_delays(descriptor, 8000, 160, MAX_PAYLOAD + 1, tuple.delays())
+            },
             None => unsafe { Jitter::new_at_rate(descriptor, 8000, 160, MAX_PAYLOAD + 1) },
         }
-            .map_err(MediaError::Jitter)?;
+        .map_err(MediaError::Jitter)?;
         Ok(Self {
             jitter,
             decoders: [Some(gsm), speex],

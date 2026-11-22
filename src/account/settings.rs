@@ -83,7 +83,10 @@ impl PreparedSettings {
         owned.secrets.directory_password =
             unsafe { owned.bytes(secrets.directory_password, 4096)? };
         owned.secrets.proxy_password = unsafe { owned.bytes(secrets.proxy_password, 4096)? };
-        let owned = Self { timing: None, backing: Arc::new(owned) };
+        let owned = Self {
+            timing: None,
+            backing: Arc::new(owned),
+        };
         if owned.local_node().is_empty()
             || !owned.local_node().bytes().all(|byte| byte.is_ascii_digit())
             || owned.callsign().is_empty()
@@ -91,7 +94,9 @@ impl PreparedSettings {
                 .callsign()
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || b"-/*_".contains(&byte))
-            || owned.known(owned.backing.secrets.directory_password).is_empty()
+            || owned
+                .known(owned.backing.secrets.directory_password)
+                .is_empty()
             || owned.backing.config.transport.directory_servers.count == 0
             || owned
                 .directory_servers()
@@ -128,7 +133,6 @@ impl PreparedSettings {
         }
         Ok(owned)
     }
-
 }
 
 impl AccountBacking {
@@ -231,11 +235,13 @@ impl PreparedSettings {
             || match self.backing.config.transport.kind {
                 0 => {
                     self.bind_address() != next.bind_address()
-                        || self.backing.config.transport.audio_port != next.backing.config.transport.audio_port
+                        || self.backing.config.transport.audio_port
+                            != next.backing.config.transport.audio_port
                 }
                 _ => {
                     self.proxy_host() != next.proxy_host()
-                        || self.backing.config.transport.proxy_port != next.backing.config.transport.proxy_port
+                        || self.backing.config.transport.proxy_port
+                            != next.backing.config.transport.proxy_port
                         || self.proxy_password() != next.proxy_password()
                 }
             }
@@ -244,21 +250,40 @@ impl PreparedSettings {
     pub(crate) fn same_network_policy(&self, other: &Self) -> bool {
         let policy = |v: &Self| {
             let p = &v.backing.config.policy;
-            [p.max_stations, p.max_pending_handshakes, p.connect_timeout_ms, p.directory_timeout_ms,
-             p.registration_refresh_ms, p.directory_refresh_ms, p.directory_retry_ms, p.directory_freshness_ms]
+            [
+                p.max_stations,
+                p.max_pending_handshakes,
+                p.connect_timeout_ms,
+                p.directory_timeout_ms,
+                p.registration_refresh_ms,
+                p.directory_refresh_ms,
+                p.directory_retry_ms,
+                p.directory_freshness_ms,
+            ]
         };
         let station = |v: &Self| {
             let s = &v.backing.config.station;
-            [s.latitude, s.longitude, s.frequency_mhz, s.tone_hz, s.power_w, s.antenna_height_m,
-             s.antenna_gain_db, s.antenna_direction_deg]
+            [
+                s.latitude,
+                s.longitude,
+                s.frequency_mhz,
+                s.tone_hz,
+                s.power_w,
+                s.antenna_height_m,
+                s.antenna_gain_db,
+                s.antenna_direction_deg,
+            ]
         };
         let a = self.directory_login();
         let b = other.directory_login();
-        policy(self) == policy(other) && station(self) == station(other)
-            && a.description == b.description && a.email == b.email
+        policy(self) == policy(other)
+            && station(self) == station(other)
+            && a.description == b.description
+            && a.email == b.email
             && self.aprs_server() == other.aprs_server()
             && self.directory_servers().eq(other.directory_servers())
-            && self.allow().eq(other.allow()) && self.deny().eq(other.deny())
+            && self.allow().eq(other.allow())
+            && self.deny().eq(other.deny())
     }
 
     /// Owning controller identity.

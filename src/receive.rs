@@ -117,7 +117,10 @@ impl Receiver {
         }
     }
 
-    pub(crate) fn set_delays(&mut self, timing: crate::ffi::JitterTimingMs) -> Result<(), MediaError> {
+    pub(crate) fn set_delays(
+        &mut self,
+        timing: crate::ffi::JitterTimingMs,
+    ) -> Result<(), MediaError> {
         self.playout.set_delays(timing)
     }
 

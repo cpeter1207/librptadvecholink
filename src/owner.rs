@@ -161,7 +161,10 @@ impl Account {
     fn legacy(&self) -> Result<LegacyOperation<'_>, Status> {
         let lock = self.operation.lock().map_err(|_| Status::Failed)?;
         self.state.lock().map_err(|_| Status::Failed)?.legacy_busy = true;
-        Ok(LegacyOperation { account: self, _lock: lock })
+        Ok(LegacyOperation {
+            account: self,
+            _lock: lock,
+        })
     }
 
     pub(crate) fn new(
@@ -363,7 +366,9 @@ pub(crate) unsafe extern "C" fn account_activate(
         if state.stopped {
             return Status::Closed;
         }
-        if state.lease.is_some() { return Status::Full; }
+        if state.lease.is_some() {
+            return Status::Full;
+        }
         if state.activated {
             return Status::Invalid;
         }
@@ -422,10 +427,13 @@ impl Account {
                 return Status::Closed;
             }
             if state.settings.as_ref().is_some_and(|s| s.timing.is_some())
-                || next.as_ref().is_some_and(|s| s.timing.is_some()) {
+                || next.as_ref().is_some_and(|s| s.timing.is_some())
+            {
                 return Status::Invalid;
             }
-            if state.lease.is_some() { return Status::Full; }
+            if state.lease.is_some() {
+                return Status::Full;
+            }
             (
                 state.settings.as_ref().map(Arc::clone),
                 state
@@ -522,8 +530,12 @@ pub(crate) unsafe extern "C" fn account_apply_prepared(
         if state.stopped {
             return Status::Closed;
         }
-        if state.settings.as_ref().is_some_and(|s| s.timing.is_some()) { return Status::Invalid; }
-        if state.lease.is_some() { return Status::Full; }
+        if state.settings.as_ref().is_some_and(|s| s.timing.is_some()) {
+            return Status::Invalid;
+        }
+        if state.lease.is_some() {
+            return Status::Full;
+        }
         if state.activated || state.generation != 0 {
             return Status::Invalid;
         }
@@ -656,11 +668,21 @@ pub(crate) unsafe extern "C" fn account_stop(account: *mut ffi::Account) -> Stat
 }
 
 pub(crate) unsafe extern "C" fn account_destroy(account: *mut ffi::Account) {
-    let Some(owner) = (unsafe { account.cast::<Account>().as_ref() }) else { return; };
-    if Handle::try_current().is_ok() { return; }
-    let Ok(operation) = owner.legacy() else { return; };
-    if owner.state.lock().is_ok_and(|s| s.lease.is_none() && s.undrained.is_none())
-        && exchange::stop(owner) == Status::Ok {
+    let Some(owner) = (unsafe { account.cast::<Account>().as_ref() }) else {
+        return;
+    };
+    if Handle::try_current().is_ok() {
+        return;
+    }
+    let Ok(operation) = owner.legacy() else {
+        return;
+    };
+    if owner
+        .state
+        .lock()
+        .is_ok_and(|s| s.lease.is_none() && s.undrained.is_none())
+        && exchange::stop(owner) == Status::Ok
+    {
         drop(operation);
         drop(unsafe { Box::from_raw(account.cast::<Account>()) });
     }
@@ -723,7 +745,9 @@ impl Peer {
     }
 
     fn validate(&self) -> Status {
-        if self.binding.epoch.load().is_some() { return Status::Pending; }
+        if self.binding.epoch.load().is_some() {
+            return Status::Pending;
+        }
         if !self.live()
             || self.created.elapsed()
                 >= Duration::from_millis(

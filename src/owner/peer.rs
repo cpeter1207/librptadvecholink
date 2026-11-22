@@ -89,7 +89,9 @@ impl Drop for SerialOwner {
                 let _ = serial.try_transport_send(peer, Channel::Control, &packet, None);
             }
         }
-        peer.witness.cleaned.store(true, std::sync::atomic::Ordering::Release);
+        peer.witness
+            .cleaned
+            .store(true, std::sync::atomic::Ordering::Release);
         peer.binding.changed.notify_one();
     }
 }
@@ -267,7 +269,8 @@ pub(crate) unsafe extern "C" fn peer_attach(
     ));
     drivers.retain(|member| !member.driver.joined());
     drivers.push(super::exchange::Member {
-        driver: Arc::clone(&driver), witness: Arc::clone(&peer.witness),
+        driver: Arc::clone(&driver),
+        witness: Arc::clone(&peer.witness),
     });
     *output = Box::into_raw(Box::new(Registration { driver, peer })).cast();
     Status::Ok
@@ -473,7 +476,11 @@ impl Serial {
     fn event(&mut self, peer: &Peer, event: PeerEvent) {
         let epoch = peer.binding.epoch.load_full();
         if let Some(epoch) = epoch.as_ref() {
-            if !self.last_epoch.as_ref().is_some_and(|old| Arc::ptr_eq(old, epoch)) {
+            if !self
+                .last_epoch
+                .as_ref()
+                .is_some_and(|old| Arc::ptr_eq(old, epoch))
+            {
                 self.apply_timing_epoch(peer, epoch);
             }
         } else if peer.binding.live.load(std::sync::atomic::Ordering::Acquire) {
@@ -496,7 +503,13 @@ impl Serial {
             }
         };
         if !peer.binding.live.load(std::sync::atomic::Ordering::Acquire)
-            || !peer.binding.epoch.load().as_ref().is_some_and(|current| Arc::ptr_eq(current, epoch)) {
+            || !peer
+                .binding
+                .epoch
+                .load()
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, epoch))
+        {
             return;
         }
         let desired = &epoch.settings;
@@ -504,9 +517,14 @@ impl Serial {
         // Its Rust client elides unchanged tuples. Such a no-op cannot establish
         // restoration after an error, so retain uncertainty through actual cleanup.
         let applied = !(self.timing_uncertain && self.settings.timing == desired.timing)
-            && self.receiver.set_delays(desired.timing.expect("managed epoch")).is_ok();
+            && self
+                .receiver
+                .set_delays(desired.timing.expect("managed epoch"))
+                .is_ok();
         self.timing_uncertain = !applied;
-        if applied { self.apply_policy(desired.clone()); }
+        if applied {
+            self.apply_policy(desired.clone());
+        }
         self.last_epoch = Some(epoch.clone());
         peer.witness.record(epoch, applied);
         peer.binding.changed.notify_one();

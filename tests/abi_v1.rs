@@ -512,15 +512,47 @@ fn direct_timing_receipt_checks_extent_and_revision_before_writing() {
     let api = unsafe { &*rptadv_echolink_descriptor_v1() };
     let begin = api.account_exchange_prepared.unwrap();
     let stage = api.account_set_prepared_jitter.unwrap();
-    assert_eq!(unsafe { stage(ptr::null_mut(), ptr::null()) }, Status::Invalid);
+    assert_eq!(
+        unsafe { stage(ptr::null_mut(), ptr::null()) },
+        Status::Invalid
+    );
     let mut short = 4_u32;
-    assert_eq!(unsafe { begin(ptr::null_mut(), ptr::null_mut(), 1, ptr::from_mut(&mut short).cast()) }, Status::Invalid);
+    assert_eq!(
+        unsafe {
+            begin(
+                ptr::null_mut(),
+                ptr::null_mut(),
+                1,
+                ptr::from_mut(&mut short).cast(),
+            )
+        },
+        Status::Invalid
+    );
     assert_eq!(short, 4);
-    let mut out = ExchangeReceipt { attempt: 13, abi_version: 2, ..Default::default() };
-    assert_eq!(unsafe { begin(ptr::null_mut(), ptr::null_mut(), 1, &mut out) }, Status::Invalid);
+    let mut out = ExchangeReceipt {
+        attempt: 13,
+        abi_version: 2,
+        ..Default::default()
+    };
+    assert_eq!(
+        unsafe { begin(ptr::null_mut(), ptr::null_mut(), 1, &mut out) },
+        Status::Invalid
+    );
     assert_eq!((out.attempt, out.abi_version), (13, 2));
     out.abi_version = 1;
-    assert_eq!(unsafe { begin(ptr::null_mut(), ptr::null_mut(), 1, &mut out) }, Status::Invalid);
-    assert_eq!((out.struct_size, out.abi_version, out.attempt, out.account_generation, out.outcome, out.reserved),
-        (32, 1, 0, 0, 0, 0));
+    assert_eq!(
+        unsafe { begin(ptr::null_mut(), ptr::null_mut(), 1, &mut out) },
+        Status::Invalid
+    );
+    assert_eq!(
+        (
+            out.struct_size,
+            out.abi_version,
+            out.attempt,
+            out.account_generation,
+            out.outcome,
+            out.reserved
+        ),
+        (32, 1, 0, 0, 0, 0)
+    );
 }

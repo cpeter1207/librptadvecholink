@@ -99,7 +99,10 @@ impl DirectPeer {
             Status::Ok
         );
         if let Some(tuple) = timing {
-            assert_eq!(unsafe { api.account_set_prepared_jitter.unwrap()(account, &tuple) }, Status::Ok);
+            assert_eq!(
+                unsafe { api.account_set_prepared_jitter.unwrap()(account, &tuple) },
+                Status::Ok
+            );
         }
         drop((audio, control));
         let mut result = Self {
@@ -759,7 +762,10 @@ fn real_account_io_failure_preserves_reload_errors_and_retirement_ownership() {
         );
         if abort_bridge {
             assert!(account.state.lock().unwrap().active.is_none());
-            assert_eq!(unsafe { fixture.api.account_stop.unwrap()(fixture.account) }, Status::Failed);
+            assert_eq!(
+                unsafe { fixture.api.account_stop.unwrap()(fixture.account) },
+                Status::Failed
+            );
         } else {
             assert!(
                 account
@@ -1323,9 +1329,20 @@ fn retired_serial_turn_and_failed_capabilities_cannot_enter_the_host() {
 #[test]
 fn managed_refusal_uncertainty_and_terminal_drain_keep_the_original_pair() {
     use std::sync::atomic::AtomicBool;
-    let tuple = ffi::JitterTimingMs { minimum_ms: 20, initial_ms: 40, maximum_ms: 100 };
-    let edit = ffi::JitterTimingMs { minimum_ms: 40, initial_ms: 80, maximum_ms: 120 };
-    struct Gate { held: AtomicBool, entered: AtomicBool }
+    let tuple = ffi::JitterTimingMs {
+        minimum_ms: 20,
+        initial_ms: 40,
+        maximum_ms: 100,
+    };
+    let edit = ffi::JitterTimingMs {
+        minimum_ms: 40,
+        initial_ms: 80,
+        maximum_ms: 120,
+    };
+    struct Gate {
+        held: AtomicBool,
+        entered: AtomicBool,
+    }
     unsafe extern "C" fn hold(context: *mut c_void) -> i32 {
         let gate = unsafe { &*context.cast::<Gate>() };
         gate.entered.store(true, Ordering::Release);
@@ -1336,10 +1353,15 @@ fn managed_refusal_uncertainty_and_terminal_drain_keep_the_original_pair() {
     }
     struct Release<'a>(&'a Gate);
     impl Drop for Release<'_> {
-        fn drop(&mut self) { self.0.held.store(false, Ordering::Release); }
+        fn drop(&mut self) {
+            self.0.held.store(false, Ordering::Release);
+        }
     }
     for mode in 0..4 {
-        let gate = Gate { held: AtomicBool::new(true), entered: AtomicBool::new(false) };
+        let gate = Gate {
+            held: AtomicBool::new(true),
+            entered: AtomicBool::new(false),
+        };
         let mut fixture = DirectPeer::open_with_timing(false, Some(tuple));
         let release = Release(&gate);
         let account = unsafe { &*fixture.account.cast::<crate::owner::Account>() };
@@ -1348,21 +1370,55 @@ fn managed_refusal_uncertainty_and_terminal_drain_keep_the_original_pair() {
         let stage = api.account_set_prepared_jitter.unwrap();
         let exchange = api.account_exchange_prepared.unwrap();
         let mut candidate = ptr::null_mut();
-        assert_eq!(unsafe { api.account_prepare.unwrap()(fixture.context, binding.settings.as_abi(),
-            &secrets("fixture-password"), &mut candidate) }, Status::Ok);
-        assert_eq!(unsafe { api.account_apply_prepared.unwrap()(fixture.account, candidate) }, Status::Invalid);
+        assert_eq!(
+            unsafe {
+                api.account_prepare.unwrap()(
+                    fixture.context,
+                    binding.settings.as_abi(),
+                    &secrets("fixture-password"),
+                    &mut candidate,
+                )
+            },
+            Status::Ok
+        );
+        assert_eq!(
+            unsafe { api.account_apply_prepared.unwrap()(fixture.account, candidate) },
+            Status::Invalid
+        );
         assert_eq!(unsafe { stage(candidate, &edit) }, Status::Ok);
-        assert_eq!(unsafe { api.peer_attach.unwrap()(fixture.context, fixture.qso, Some(hold),
-            ptr::from_ref(&gate).cast_mut().cast(), &mut fixture.registration) }, Status::Ok);
+        assert_eq!(
+            unsafe {
+                api.peer_attach.unwrap()(
+                    fixture.context,
+                    fixture.qso,
+                    Some(hold),
+                    ptr::from_ref(&gate).cast_mut().cast(),
+                    &mut fixture.registration,
+                )
+            },
+            Status::Ok
+        );
         assert!(proxy_login::wait(|| gate.entered.load(Ordering::Acquire)));
         let mut out = ffi::ExchangeReceipt::default();
-        assert_eq!(unsafe { exchange(fixture.account, candidate, 7, &mut out) }, Status::Pending);
+        assert_eq!(
+            unsafe { exchange(fixture.account, candidate, 7, &mut out) },
+            Status::Pending
+        );
         let generation = out.account_generation;
-        assert_eq!(unsafe { exchange(candidate, fixture.account, 8, &mut out) }, Status::Full);
+        assert_eq!(
+            unsafe { exchange(candidate, fixture.account, 8, &mut out) },
+            Status::Full
+        );
         assert_eq!((out.attempt, out.outcome), (0, 0));
-        assert_eq!(unsafe { api.account_activate.unwrap()(candidate, None, ptr::null_mut()) }, Status::Full);
+        assert_eq!(
+            unsafe { api.account_activate.unwrap()(candidate, None, ptr::null_mut()) },
+            Status::Full
+        );
         unsafe { api.account_destroy.unwrap()(candidate) };
-        assert_eq!(unsafe { api.account_stop.unwrap()(candidate) }, Status::Full);
+        assert_eq!(
+            unsafe { api.account_stop.unwrap()(candidate) },
+            Status::Full
+        );
         let wait_for = |expected: u32, out: &mut ffi::ExchangeReceipt| {
             assert!(proxy_login::wait(|| {
                 let status = unsafe { exchange(fixture.account, candidate, 7, out) };
@@ -1377,32 +1433,68 @@ fn managed_refusal_uncertainty_and_terminal_drain_keep_the_original_pair() {
             let peer = unsafe { &*fixture.qso.cast::<Peer>() };
             peer.witness.record(&forward, false);
             binding.changed.notify_one();
-            assert!(proxy_login::wait(|| binding.epoch.load().as_ref().is_some_and(|v| !Arc::ptr_eq(v, &forward))));
+            assert!(proxy_login::wait(|| binding
+                .epoch
+                .load()
+                .as_ref()
+                .is_some_and(|v| !Arc::ptr_eq(v, &forward))));
             drop(release);
             wait_for(3, &mut out);
-            assert_eq!(unsafe { exchange(fixture.account, candidate, 7, &mut out) }, Status::Failed);
+            assert_eq!(
+                unsafe { exchange(fixture.account, candidate, 7, &mut out) },
+                Status::Failed
+            );
         } else {
             if mode > 1 {
                 // Drive the existing account transport-loss transition on the retained generation.
-                binding.failure(super::super::TransportFailure::Io(std::io::ErrorKind::ConnectionReset), None);
+                binding.failure(
+                    super::super::TransportFailure::Io(std::io::ErrorKind::ConnectionReset),
+                    None,
+                );
                 wait_for(4, &mut out);
-                assert_eq!(unsafe { api.account_stop.unwrap()(candidate) }, Status::Full);
+                assert_eq!(
+                    unsafe { api.account_stop.unwrap()(candidate) },
+                    Status::Full
+                );
             }
             if mode == 3 {
-                account.state.lock().unwrap().active.as_ref().unwrap().bridge.abort();
+                account
+                    .state
+                    .lock()
+                    .unwrap()
+                    .active
+                    .as_ref()
+                    .unwrap()
+                    .bridge
+                    .abort();
             }
             let address = fixture.account.addr();
             std::thread::scope(|scope| {
-                let stopped = scope.spawn(move || unsafe { api.account_stop.unwrap()(address as *mut ffi::Account) });
+                let stopped = scope.spawn(move || unsafe {
+                    api.account_stop.unwrap()(address as *mut ffi::Account)
+                });
                 assert!(proxy_login::wait(|| !binding.live.load(Ordering::Acquire)));
                 wait_for(if mode == 1 { 1 } else { 4 }, &mut out);
                 drop(release);
-                assert_eq!(stopped.join().unwrap(), if mode == 3 { Status::Failed } else { Status::Ok });
+                assert_eq!(
+                    stopped.join().unwrap(),
+                    if mode == 3 {
+                        Status::Failed
+                    } else {
+                        Status::Ok
+                    }
+                );
             });
             wait_for(if mode == 3 { 4 } else { 5 }, &mut out);
             if mode == 3 {
-                assert_eq!(unsafe { api.account_stop.unwrap()(fixture.account) }, Status::Failed);
-                assert_eq!(unsafe { api.account_stop.unwrap()(candidate) }, Status::Full);
+                assert_eq!(
+                    unsafe { api.account_stop.unwrap()(fixture.account) },
+                    Status::Failed
+                );
+                assert_eq!(
+                    unsafe { api.account_stop.unwrap()(candidate) },
+                    Status::Full
+                );
                 unsafe { api.account_destroy.unwrap()(candidate) };
                 wait_for(4, &mut out);
                 continue;

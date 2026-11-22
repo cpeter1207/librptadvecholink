@@ -58,8 +58,14 @@ pub struct ExchangeReceipt {
 }
 impl Default for ExchangeReceipt {
     fn default() -> Self {
-        Self { struct_size: std::mem::size_of::<Self>() as u32, abi_version: 1,
-            attempt: 0, account_generation: 0, outcome: 0, reserved: 0 }
+        Self {
+            struct_size: std::mem::size_of::<Self>() as u32,
+            abi_version: 1,
+            attempt: 0,
+            account_generation: 0,
+            outcome: 0,
+            reserved: 0,
+        }
     }
 }
 impl Deref for Descriptor {

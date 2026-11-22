@@ -236,7 +236,8 @@ impl PeerDriver {
         self.control.stop();
         let mut task = self.task.lock().unwrap();
         if let Some(task) = task.take() {
-            self.joined.store(self.runtime.block_on(task).is_ok(), Ordering::Release);
+            self.joined
+                .store(self.runtime.block_on(task).is_ok(), Ordering::Release);
         }
         self.joined()
     }
