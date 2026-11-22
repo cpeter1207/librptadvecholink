@@ -474,23 +474,42 @@ impl Serial {
         let epoch = peer.binding.epoch.load_full();
         if let Some(epoch) = epoch.as_ref() {
             if !self.last_epoch.as_ref().is_some_and(|old| Arc::ptr_eq(old, epoch)) {
-                let desired = &epoch.settings;
-                // A failed native update can leave a foreign provider indeterminate.
-                // Its Rust client elides unchanged tuples. Such a no-op cannot establish
-                // restoration after an error, so retain uncertainty through actual cleanup.
-                let applied = !(self.timing_uncertain && self.settings.timing == desired.timing)
-                    && self.receiver.set_delays(desired.timing.expect("managed epoch")).is_ok();
-                self.timing_uncertain = !applied;
-                if applied { self.apply_policy(desired.clone()); }
-                self.last_epoch = Some(epoch.clone());
-                peer.witness.record(epoch, applied);
-                peer.binding.changed.notify_one();
+                self.apply_timing_epoch(peer, epoch);
             }
-        } else {
+        } else if peer.binding.live.load(std::sync::atomic::Ordering::Acquire) {
             self.last_epoch = None;
             self.apply_policy(peer.binding.current.load_full());
         }
         self.process_event(peer, event);
+    }
+
+    fn apply_timing_epoch(&mut self, peer: &Peer, epoch: &Arc<super::exchange::Epoch>) {
+        // Only terminal stop takes the write side. It drops the epoch before
+        // reopening this guard; neither an audio turn nor a host callback waits.
+        let _claim = match peer.binding.timing_gate.try_read() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::WouldBlock) => return,
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                peer.witness.record(epoch, false);
+                peer.binding.changed.notify_one();
+                return;
+            }
+        };
+        if !peer.binding.live.load(std::sync::atomic::Ordering::Acquire)
+            || !peer.binding.epoch.load().as_ref().is_some_and(|current| Arc::ptr_eq(current, epoch)) {
+            return;
+        }
+        let desired = &epoch.settings;
+        // A failed native update can leave a foreign provider indeterminate.
+        // Its Rust client elides unchanged tuples. Such a no-op cannot establish
+        // restoration after an error, so retain uncertainty through actual cleanup.
+        let applied = !(self.timing_uncertain && self.settings.timing == desired.timing)
+            && self.receiver.set_delays(desired.timing.expect("managed epoch")).is_ok();
+        self.timing_uncertain = !applied;
+        if applied { self.apply_policy(desired.clone()); }
+        self.last_epoch = Some(epoch.clone());
+        peer.witness.record(epoch, applied);
+        peer.binding.changed.notify_one();
     }
 
     fn apply_policy(&mut self, settings: Arc<crate::account::settings::PreparedSettings>) {

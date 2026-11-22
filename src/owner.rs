@@ -78,6 +78,8 @@ struct Binding {
     // Joined registrations are pruned on attach. Retain every other actual join handle.
     drivers: Mutex<Vec<exchange::Member>>,
     epoch: arc_swap::ArcSwapOption<exchange::Epoch>,
+    // A retained native timing call must finish before terminal closure.
+    timing_gate: std::sync::RwLock<()>,
     changed: tokio::sync::Notify,
     loss_epoch: std::sync::atomic::AtomicU64,
     first_failure: Mutex<Option<TransportFailure>>,
@@ -259,6 +261,7 @@ impl Account {
             available: AtomicBool::new(true),
             drivers: Mutex::new(Vec::new()),
             epoch: Default::default(),
+            timing_gate: Default::default(),
             changed: Default::default(),
             loss_epoch: Default::default(),
             first_failure: Mutex::new(None),

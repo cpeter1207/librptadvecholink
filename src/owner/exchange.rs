@@ -167,14 +167,14 @@ pub(crate) unsafe extern "C" fn account_set_prepared_jitter(
     if state.lease.is_some() || state.legacy_busy { return Status::Full; }
     if state.stopped { return Status::Closed; }
     if state.activated || state.active.is_some() || state.generation != 0 { return Status::Invalid; }
-    let Some(settings) = state.settings.as_mut().and_then(Arc::get_mut) else { return Status::Invalid; };
+    let Some(settings) = state.settings.as_mut() else { return Status::Invalid; };
     if settings.as_abi().transport.kind != 0 { return Status::Invalid; }
     let probe = unsafe { rptadv_jitter_client::Jitter::with_delays(
         resources.jitter_descriptor(), 8000, 160, 253, tuple.delays(),
     ) };
     match probe {
         Ok(probe) if probe.supports_delay_update() => {
-            settings.timing = Some(*tuple);
+            Arc::make_mut(settings).timing = Some(*tuple);
             Status::Ok
         }
         Ok(_) => Status::Unsupported,
@@ -271,8 +271,8 @@ pub(crate) unsafe extern "C" fn account_exchange_prepared(
 
 /// Called with the account lifecycle operation reserved, outside executor threads.
 pub(super) fn stop(account: &Account) -> Status {
-    let (active, pair, unsettled) = {
-        let mut state = account.state.lock().unwrap();
+    let pair = {
+        let state = account.state.lock().unwrap();
         if let Some(result) = state.drain { return result; }
         let pair = state.lease.clone();
         if let Some(p) = &pair {
@@ -281,16 +281,29 @@ pub(super) fn stop(account: &Account) -> Status {
                 return finalize(account, p);
             }
             p.stop.send_replace(true);
-            let _gate = p.binding.drivers.lock().unwrap();
+        }
+        pair
+    };
+    // Lifecycle ownership excludes pair replacement. Keep target state available
+    // to exact polls while a previously claimed synchronous native call finishes.
+    let write = pair.as_ref().map(|p| p.binding.timing_gate.write());
+    let gate_confirmed = write.as_ref().is_none_or(Result::is_ok);
+    let exclusive = write.map(|guard| guard.unwrap_or_else(std::sync::PoisonError::into_inner));
+    let (active, unsettled) = {
+        let mut state = account.state.lock().unwrap();
+        if let Some(p) = &pair {
+            let _members = p.binding.drivers.lock().unwrap();
             p.binding.live.store(false, Ordering::Release);
+            p.binding.epoch.store(None);
         }
         let unsettled = pair.as_ref().is_some_and(|p| matches!(p.outcome.load(Ordering::Acquire), PENDING | UNCERTAIN));
         state.stopped = true;
-        (state.active.take(), pair, unsettled)
+        (state.active.take(), unsettled)
     };
+    drop(exclusive);
     let joined = pair.as_ref().is_none_or(|p| p.join(&account.runtime));
     let mut status = active.map_or(Status::Ok, |active| account.retire(active));
-    if !joined { status = Status::Failed; }
+    if !gate_confirmed || !joined { status = Status::Failed; }
     let mut state = account.state.lock().unwrap();
     state.drain = Some(status);
     if let Some(p) = pair {

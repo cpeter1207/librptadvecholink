@@ -6,6 +6,7 @@ use std::{
     mem::{needs_drop, size_of},
     net::Ipv4Addr,
     ptr, slice, str,
+    sync::Arc,
 };
 
 const MAX_OWNED_BYTES: usize = 1024 * 1024;
@@ -13,8 +14,15 @@ const _: () = assert!(!needs_drop::<AccountConfig>() && !needs_drop::<AccountSec
 
 /// Account preparation copies foreign bytes once, retaining stable allocations until shutdown.
 /// There is deliberately no Debug/Display implementation for credential-bearing state.
+#[derive(Clone)]
 pub struct PreparedSettings {
     pub(crate) timing: Option<crate::ffi::JitterTimingMs>,
+    backing: Arc<AccountBacking>,
+}
+
+// A snapshot may be displaced onto another dormant handle. Both snapshots
+// retain the same immutable allocations for every borrowed ABI pointer.
+struct AccountBacking {
     config: AccountConfig,
     secrets: AccountSecrets,
     buffers: Vec<Box<[u8]>>,
@@ -24,8 +32,8 @@ pub struct PreparedSettings {
 
 // Every exposed pointer is replaced with immutable, uniquely retained boxed storage
 // before publication. No method mutates those buffers after preparation.
-unsafe impl Send for PreparedSettings {}
-unsafe impl Sync for PreparedSettings {}
+unsafe impl Send for AccountBacking {}
+unsafe impl Sync for AccountBacking {}
 
 impl PreparedSettings {
     /// Validate resolved enabled-account values and own all borrowed fields, without I/O.
@@ -47,8 +55,7 @@ impl PreparedSettings {
         }
         // SAFETY: ABI records are borrowed POD, enforced by the compile-time Drop check.
         // On any failure their raw fields own nothing; only the backing vectors release data.
-        let mut owned = Self {
-            timing: None,
+        let mut owned = AccountBacking {
             config: unsafe { ptr::read(config) },
             secrets: unsafe { ptr::read(secrets) },
             buffers: Vec::new(),
@@ -76,6 +83,7 @@ impl PreparedSettings {
         owned.secrets.directory_password =
             unsafe { owned.bytes(secrets.directory_password, 4096)? };
         owned.secrets.proxy_password = unsafe { owned.bytes(secrets.proxy_password, 4096)? };
+        let owned = Self { timing: None, backing: Arc::new(owned) };
         if owned.local_node().is_empty()
             || !owned.local_node().bytes().all(|byte| byte.is_ascii_digit())
             || owned.callsign().is_empty()
@@ -83,27 +91,27 @@ impl PreparedSettings {
                 .callsign()
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || b"-/*_".contains(&byte))
-            || owned.known(owned.secrets.directory_password).is_empty()
-            || owned.config.transport.directory_servers.count == 0
+            || owned.known(owned.backing.secrets.directory_password).is_empty()
+            || owned.backing.config.transport.directory_servers.count == 0
             || owned
                 .directory_servers()
                 .any(|host| host.is_empty() || host.chars().any(char::is_whitespace))
         {
             return Err(Status::Invalid);
         }
-        match owned.config.transport.kind {
-            0 if owned.config.transport.audio_port != 0
-                && owned.config.transport.audio_port < u16::MAX
+        match owned.backing.config.transport.kind {
+            0 if owned.backing.config.transport.audio_port != 0
+                && owned.backing.config.transport.audio_port < u16::MAX
                 && owned
-                    .known(owned.config.transport.bind_address)
+                    .known(owned.backing.config.transport.bind_address)
                     .parse::<Ipv4Addr>()
                     .is_ok() => {}
-            1 if owned.config.transport.proxy_port != 0
+            1 if owned.backing.config.transport.proxy_port != 0
                 && !owned.proxy_host().is_empty()
                 && !owned.proxy_host().chars().any(char::is_whitespace) => {}
             _ => return Err(Status::Invalid),
         }
-        let endpoint = owned.known(owned.config.aprs_server);
+        let endpoint = owned.known(owned.backing.config.aprs_server);
         if !endpoint.is_empty() {
             let (host, port) = endpoint.rsplit_once(':').ok_or(Status::Invalid)?;
             let port = port.parse::<u16>().map_err(|_| Status::Invalid)?;
@@ -113,7 +121,7 @@ impl PreparedSettings {
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || b".-_".contains(&byte))
                 || port == 0
-                || (owned.config.transport.kind == 1 && port != 5199)
+                || (owned.backing.config.transport.kind == 1 && port != 5199)
             {
                 return Err(Status::Invalid);
             }
@@ -121,6 +129,9 @@ impl PreparedSettings {
         Ok(owned)
     }
 
+}
+
+impl AccountBacking {
     fn charge(&mut self, bytes: usize) -> Result<(), Status> {
         self.remaining = self.remaining.checked_sub(bytes).ok_or(Status::Invalid)?;
         Ok(())
@@ -180,7 +191,9 @@ impl PreparedSettings {
         self.lists.push(copy);
         Ok(field)
     }
+}
 
+impl PreparedSettings {
     fn known(&self, span: ByteSpan) -> &str {
         // SAFETY: only private records are passed here; every span has been replaced
         // with retained immutable storage and checked as UTF-8 during preparation.
@@ -204,7 +217,7 @@ impl PreparedSettings {
 
     /// Borrow the owned record for a synchronous foreign call; retain this owner throughout it.
     pub fn as_abi(&self) -> &AccountConfig {
-        &self.config
+        &self.backing.config
     }
 
     /// Identity, credentials or the active transport require an account handoff.
@@ -212,17 +225,17 @@ impl PreparedSettings {
     pub fn requires_handoff(&self, next: &Self) -> bool {
         self.local_node() != next.local_node()
             || self.callsign() != next.callsign()
-            || self.config.node_number != next.config.node_number
+            || self.backing.config.node_number != next.backing.config.node_number
             || self.directory_login().password != next.directory_login().password
-            || self.config.transport.kind != next.config.transport.kind
-            || match self.config.transport.kind {
+            || self.backing.config.transport.kind != next.backing.config.transport.kind
+            || match self.backing.config.transport.kind {
                 0 => {
                     self.bind_address() != next.bind_address()
-                        || self.config.transport.audio_port != next.config.transport.audio_port
+                        || self.backing.config.transport.audio_port != next.backing.config.transport.audio_port
                 }
                 _ => {
                     self.proxy_host() != next.proxy_host()
-                        || self.config.transport.proxy_port != next.config.transport.proxy_port
+                        || self.backing.config.transport.proxy_port != next.backing.config.transport.proxy_port
                         || self.proxy_password() != next.proxy_password()
                 }
             }
@@ -230,12 +243,12 @@ impl PreparedSettings {
     /// Compare the inputs consumed by the retained directory, router and APRS owners.
     pub(crate) fn same_network_policy(&self, other: &Self) -> bool {
         let policy = |v: &Self| {
-            let p = &v.config.policy;
+            let p = &v.backing.config.policy;
             [p.max_stations, p.max_pending_handshakes, p.connect_timeout_ms, p.directory_timeout_ms,
              p.registration_refresh_ms, p.directory_refresh_ms, p.directory_retry_ms, p.directory_freshness_ms]
         };
         let station = |v: &Self| {
-            let s = &v.config.station;
+            let s = &v.backing.config.station;
             [s.latitude, s.longitude, s.frequency_mhz, s.tone_hz, s.power_w, s.antenna_height_m,
              s.antenna_gain_db, s.antenna_direction_deg]
         };
@@ -250,23 +263,23 @@ impl PreparedSettings {
 
     /// Owning controller identity.
     pub fn local_node(&self) -> &str {
-        self.known(self.config.local_node)
+        self.known(self.backing.config.local_node)
     }
     /// This account's validated station label.
     pub fn callsign(&self) -> &str {
-        self.known(self.config.callsign)
+        self.known(self.backing.config.callsign)
     }
     /// Bounded peer SDES NAME, separate from the directory's longer QTH fallback.
     pub fn station_name(&self) -> &str {
-        self.known(self.config.station.name)
+        self.known(self.backing.config.station.name)
     }
     /// Public station information for connected peers, never human chat.
     pub fn station_information(&self) -> &str {
-        self.known(self.config.station.status_message)
+        self.known(self.backing.config.station.status_message)
     }
     /// Optional owned metadata destination; it does not select a QSO transport.
     pub fn aprs_server(&self) -> Option<(&str, u16)> {
-        let endpoint = self.known(self.config.aprs_server);
+        let endpoint = self.known(self.backing.config.aprs_server);
         if endpoint.is_empty() {
             return None;
         }
@@ -274,27 +287,27 @@ impl PreparedSettings {
         Some((host, port.parse().expect("prepared APRS port")))
     }
     pub(crate) fn bind_address(&self) -> &str {
-        self.known(self.config.transport.bind_address)
+        self.known(self.backing.config.transport.bind_address)
     }
     /// Configured standard Proxy endpoint, not an HTTP proxy.
     pub fn proxy_host(&self) -> &str {
-        self.known(self.config.transport.proxy_host)
+        self.known(self.backing.config.transport.proxy_host)
     }
     /// Borrow only for standard Proxy authentication; never log or format it.
     pub fn proxy_password(&self) -> &str {
-        self.known(self.secrets.proxy_password)
+        self.known(self.backing.secrets.proxy_password)
     }
     /// Ordered directory hosts, independent of QSO endpoints.
     pub fn directory_servers(&self) -> impl Iterator<Item = &str> {
-        self.entries(self.config.transport.directory_servers)
+        self.entries(self.backing.config.transport.directory_servers)
     }
     /// Normalized allow patterns resolved by the controller.
     pub fn allow(&self) -> impl Iterator<Item = &str> {
-        self.entries(self.config.policy.allow)
+        self.entries(self.backing.config.policy.allow)
     }
     /// Deny patterns retain precedence over allow.
     pub fn deny(&self) -> impl Iterator<Item = &str> {
-        self.entries(self.config.policy.deny)
+        self.entries(self.backing.config.policy.deny)
     }
     /// Format RF/location metadata for the EchoLink APRS LOCATION item.
     /// Coordinates round to hundredths of a minute with degree carry. PHG
@@ -309,7 +322,7 @@ impl PreparedSettings {
         if status.len() > 255 {
             return Err(WireError::TooLarge);
         }
-        let station = &self.config.station;
+        let station = &self.backing.config.station;
         let latitude = (station.latitude.abs() * 6000.0).round() as u32;
         let longitude = (station.longitude.abs() * 6000.0).round() as u32;
         let digit = |value: f64| value.round().clamp(0.0, 9.0) as u8;
@@ -343,16 +356,16 @@ impl PreparedSettings {
     }
     /// Borrow credentials only while creating one directory request.
     pub fn directory_login(&self) -> DirectoryLogin<'_> {
-        let name = self.known(self.config.station.name);
+        let name = self.known(self.backing.config.station.name);
         DirectoryLogin {
             callsign: self.callsign(),
-            password: self.known(self.secrets.directory_password),
+            password: self.known(self.backing.secrets.directory_password),
             description: if name.is_empty() {
-                self.known(self.config.station.location)
+                self.known(self.backing.config.station.location)
             } else {
                 name
             },
-            email: self.known(self.config.station.email),
+            email: self.known(self.backing.config.station.email),
         }
     }
 }

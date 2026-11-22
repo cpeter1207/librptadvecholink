@@ -484,6 +484,7 @@ fn binding_for_test(
         live: std::sync::atomic::AtomicBool::new(true),
         drivers: std::sync::Mutex::new(Vec::new()),
         epoch: Default::default(),
+        timing_gate: Default::default(),
         changed: Default::default(),
         loss_epoch: Default::default(),
         first_failure: std::sync::Mutex::new(None),
