@@ -4,6 +4,12 @@
 #include <assert.h>
 #include <string.h>
 
+_Static_assert(sizeof(struct rptadv_echolink_exchange_receipt) == 32, "checked timing receipt");
+_Static_assert(offsetof(struct rptadv_echolink_descriptor_v1, account_set_prepared_jitter) ==
+                   RPTADV_ECHOLINK_DESCRIPTOR_EGRESS_MIN_SIZE, "released egress prefix");
+_Static_assert(sizeof(struct rptadv_echolink_descriptor_v1) ==
+                   RPTADV_ECHOLINK_DESCRIPTOR_TIMING_MIN_SIZE, "complete managed suffix");
+
 _Static_assert(sizeof(struct rptadv_echolink_egress_observer_v1) == 32,
                "complete native eligibility metadata observer");
 _Static_assert(offsetof(struct rptadv_echolink_descriptor_v1, peer_retire_egress) ==

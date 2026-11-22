@@ -14,6 +14,7 @@ const _: () = assert!(!needs_drop::<AccountConfig>() && !needs_drop::<AccountSec
 /// Account preparation copies foreign bytes once, retaining stable allocations until shutdown.
 /// There is deliberately no Debug/Display implementation for credential-bearing state.
 pub struct PreparedSettings {
+    pub(crate) timing: Option<crate::ffi::JitterTimingMs>,
     config: AccountConfig,
     secrets: AccountSecrets,
     buffers: Vec<Box<[u8]>>,
@@ -47,6 +48,7 @@ impl PreparedSettings {
         // SAFETY: ABI records are borrowed POD, enforced by the compile-time Drop check.
         // On any failure their raw fields own nothing; only the backing vectors release data.
         let mut owned = Self {
+            timing: None,
             config: unsafe { ptr::read(config) },
             secrets: unsafe { ptr::read(secrets) },
             buffers: Vec::new(),
@@ -225,6 +227,27 @@ impl PreparedSettings {
                 }
             }
     }
+    /// Compare the inputs consumed by the retained directory, router and APRS owners.
+    pub(crate) fn same_network_policy(&self, other: &Self) -> bool {
+        let policy = |v: &Self| {
+            let p = &v.config.policy;
+            [p.max_stations, p.max_pending_handshakes, p.connect_timeout_ms, p.directory_timeout_ms,
+             p.registration_refresh_ms, p.directory_refresh_ms, p.directory_retry_ms, p.directory_freshness_ms]
+        };
+        let station = |v: &Self| {
+            let s = &v.config.station;
+            [s.latitude, s.longitude, s.frequency_mhz, s.tone_hz, s.power_w, s.antenna_height_m,
+             s.antenna_gain_db, s.antenna_direction_deg]
+        };
+        let a = self.directory_login();
+        let b = other.directory_login();
+        policy(self) == policy(other) && station(self) == station(other)
+            && a.description == b.description && a.email == b.email
+            && self.aprs_server() == other.aprs_server()
+            && self.directory_servers().eq(other.directory_servers())
+            && self.allow().eq(other.allow()) && self.deny().eq(other.deny())
+    }
+
     /// Owning controller identity.
     pub fn local_node(&self) -> &str {
         self.known(self.config.local_node)

@@ -382,12 +382,25 @@ impl NetworkControl {
         self.request(|reply| Command::Dial(node, reply)).await
     }
 
+    /// The outer result identifies rejection before dispatch. A dropped reply after
+    /// admission leaves the settings on the actual network owner unconfirmed.
+    pub(crate) fn begin_reconfigure(
+        &self, settings: Arc<PreparedSettings>,
+    ) -> Result<oneshot::Receiver<Result<(), NetworkError>>, NetworkError> {
+        if *self.stopping.borrow() { return Err(NetworkError::Stopped); }
+        let (sender, reply) = oneshot::channel();
+        self.commands.try_send(Command::Reconfigure(settings, sender)).map_err(|error| match error {
+            mpsc::error::TrySendError::Full(_) => NetworkError::Full,
+            mpsc::error::TrySendError::Closed(_) => NetworkError::Stopped,
+        })?;
+        Ok(reply)
+    }
+
     /// Commit nonexclusive settings on this same bounded account owner. Existing
     /// routes, directory jobs and talker state survive; identity/socket changes
     /// require the outer account's quiescent handoff instead.
     pub async fn reconfigure(&self, settings: Arc<PreparedSettings>) -> Result<(), NetworkError> {
-        self.request(|reply| Command::Reconfigure(settings, reply))
-            .await
+        self.begin_reconfigure(settings)?.await.map_err(|_| NetworkError::Stopped)?
     }
 
     /// Read-only current directory for final provider-bound host admission.

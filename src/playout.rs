@@ -89,6 +89,9 @@ pub struct Playout {
 }
 
 impl Playout {
+    pub(crate) fn set_delays(&mut self, timing: crate::ffi::JitterTimingMs) -> Result<(), MediaError> {
+        self.jitter.set_delays(timing.delays()).map_err(MediaError::Jitter)
+    }
     /// Copy published concealment provenance on the sole playout owner.
     pub fn concealment(&self) -> Concealment {
         self.concealment
@@ -106,6 +109,17 @@ impl Playout {
         descriptor: *const c_void,
         origin: Instant,
     ) -> Result<Self, MediaError> {
+        unsafe { Self::new_with_timing(catalog, codec, gain_db, descriptor, origin, None) }
+    }
+
+    pub(crate) unsafe fn new_with_timing(
+        catalog: &CodecCatalog,
+        codec: Codec,
+        gain_db: f64,
+        descriptor: *const c_void,
+        origin: Instant,
+        timing: Option<crate::ffi::JitterTimingMs>,
+    ) -> Result<Self, MediaError> {
         let gain = crate::media::gain(gain_db)?;
         let gsm = catalog
             .decoder(ProfileId::GsmFr, 0, FRAMES as u32, MAX_PAYLOAD)
@@ -118,7 +132,10 @@ impl Playout {
         if codec == Codec::Speex && speex.is_none() {
             return Err(MediaError::Invalid);
         }
-        let jitter = unsafe { Jitter::new_at_rate(descriptor, 8000, 160, MAX_PAYLOAD + 1) }
+        let jitter = match timing {
+            Some(tuple) => unsafe { Jitter::with_delays(descriptor, 8000, 160, MAX_PAYLOAD + 1, tuple.delays()) },
+            None => unsafe { Jitter::new_at_rate(descriptor, 8000, 160, MAX_PAYLOAD + 1) },
+        }
             .map_err(MediaError::Jitter)?;
         Ok(Self {
             jitter,

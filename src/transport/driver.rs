@@ -153,6 +153,7 @@ impl Default for PeerWait {
 pub struct PeerDriver {
     control: Arc<Control>,
     task: Mutex<Option<JoinHandle<()>>>,
+    joined: AtomicBool,
     runtime: Arc<Runtime>,
 }
 
@@ -224,18 +225,24 @@ impl PeerDriver {
         Self {
             control,
             task: Mutex::new(Some(task)),
+            joined: AtomicBool::new(false),
             runtime,
         }
     }
 
     /// Shared-access barrier permits a running callback to stop itself while detach waits.
     /// The tiny join mutex is control-only and is never acquired by packet or audio processing.
-    pub(crate) fn wait(&self) {
+    pub(crate) fn wait(&self) -> bool {
         self.control.stop();
         let mut task = self.task.lock().unwrap();
         if let Some(task) = task.take() {
-            let _ = self.runtime.block_on(task);
+            self.joined.store(self.runtime.block_on(task).is_ok(), Ordering::Release);
         }
+        self.joined()
+    }
+
+    pub(crate) fn joined(&self) -> bool {
+        self.joined.load(Ordering::Acquire)
     }
 
     /// Revisit copied account policy on the existing serial owner, without a task.

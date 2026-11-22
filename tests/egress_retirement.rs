@@ -17,7 +17,7 @@ fn egress_pair_is_optional_after_the_released_descriptor_and_null_owners_fail_cl
         size_of::<rptadv_peer_support::echolink::abi::Descriptor>()
     );
     assert_eq!(
-        size_of::<Descriptor>(),
+        offset_of!(Descriptor, account_set_prepared_jitter),
         offset_of!(Descriptor, peer_egress_observer) + size_of::<usize>()
     );
     assert_eq!(size_of::<EgressObserver>(), 32);

@@ -43,6 +43,8 @@ pub(super) struct Prepared {
 /// Only the registered serial executor may access this state, including reentrant calls.
 pub(super) struct Serial {
     settings: Arc<crate::account::settings::PreparedSettings>,
+    last_epoch: Option<Arc<super::exchange::Epoch>>,
+    timing_uncertain: bool,
     deadline: Option<Instant>,
     receiver: Receiver,
     ingress: crate::transport::mailbox::Observer,
@@ -87,6 +89,8 @@ impl Drop for SerialOwner {
                 let _ = serial.try_transport_send(peer, Channel::Control, &packet, None);
             }
         }
+        peer.witness.cleaned.store(true, std::sync::atomic::Ordering::Release);
+        peer.binding.changed.notify_one();
     }
 }
 
@@ -130,6 +134,7 @@ impl Peer {
                 transport,
             })),
             serial: std::cell::UnsafeCell::new(None),
+            witness: Default::default(),
             created,
             transmit: Arc::new(crate::transport::egress::Lifetime::default()),
         }
@@ -177,12 +182,13 @@ pub(crate) unsafe extern "C" fn peer_attach(
     let settings = peer.binding.current.load_full();
     let policy = &settings.as_abi().policy;
     let playout = match unsafe {
-        Playout::new(
+        Playout::new_with_timing(
             resources.catalog(),
             Codec::GsmFr,
             policy.receive_gain_db,
             resources.jitter_descriptor(),
             peer.created,
+            settings.timing,
         )
     } {
         Ok(playout) => playout,
@@ -213,6 +219,8 @@ pub(crate) unsafe extern "C" fn peer_attach(
         .as_ref()
         .and_then(|initial| receiver.initial(initial));
     let mut serial = Serial {
+        last_epoch: None,
+        timing_uncertain: false,
         settings,
         deadline: None,
         receiver,
@@ -257,8 +265,10 @@ pub(crate) unsafe extern "C" fn peer_attach(
             serial_turn(&owner.0, callback, event)
         },
     ));
-    drivers.retain(|driver| driver.strong_count() != 0);
-    drivers.push(Arc::downgrade(&driver));
+    drivers.retain(|member| !member.driver.joined());
+    drivers.push(super::exchange::Member {
+        driver: Arc::clone(&driver), witness: Arc::clone(&peer.witness),
+    });
     *output = Box::into_raw(Box::new(Registration { driver, peer })).cast();
     Status::Ok
 }
@@ -273,7 +283,7 @@ fn serial_turn(active: &Peer, callback: Callback, event: PeerEvent) -> Option<Pe
         let serial = unsafe { (*active.serial.get()).as_mut() }.expect("attached serial owner");
         serial.event(active, event);
     }
-    if callback.call() < 0 || active.control.is_stopped() {
+    if tokio::task::block_in_place(|| callback.call()) < 0 || active.control.is_stopped() {
         return None;
     }
     let serial = unsafe { (*active.serial.get()).as_mut() }.expect("attached serial owner");
@@ -461,7 +471,29 @@ impl Serial {
     }
 
     fn event(&mut self, peer: &Peer, event: PeerEvent) {
-        let settings = peer.binding.current.load_full();
+        let epoch = peer.binding.epoch.load_full();
+        if let Some(epoch) = epoch.as_ref() {
+            if !self.last_epoch.as_ref().is_some_and(|old| Arc::ptr_eq(old, epoch)) {
+                let desired = &epoch.settings;
+                // A failed native update can leave a foreign provider indeterminate.
+                // Its Rust client elides unchanged tuples. Such a no-op cannot establish
+                // restoration after an error, so retain uncertainty through actual cleanup.
+                let applied = !(self.timing_uncertain && self.settings.timing == desired.timing)
+                    && self.receiver.set_delays(desired.timing.expect("managed epoch")).is_ok();
+                self.timing_uncertain = !applied;
+                if applied { self.apply_policy(desired.clone()); }
+                self.last_epoch = Some(epoch.clone());
+                peer.witness.record(epoch, applied);
+                peer.binding.changed.notify_one();
+            }
+        } else {
+            self.last_epoch = None;
+            self.apply_policy(peer.binding.current.load_full());
+        }
+        self.process_event(peer, event);
+    }
+
+    fn apply_policy(&mut self, settings: Arc<crate::account::settings::PreparedSettings>) {
         if !Arc::ptr_eq(&self.settings, &settings) {
             let information_changed =
                 self.settings.station_information() != settings.station_information();
@@ -475,6 +507,9 @@ impl Serial {
                 self.queue_information();
             }
         }
+    }
+
+    fn process_event(&mut self, peer: &Peer, event: PeerEvent) {
         if self
             .deadline
             .is_some_and(|deadline| deadline <= Instant::now())

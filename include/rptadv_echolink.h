@@ -289,6 +289,21 @@ struct rptadv_echolink_egress_observer_v1 {
 };
 
 /** Sized lifecycle, network, prepared-media and optional retirement operations. */
+struct rptadv_echolink_jitter_timing_ms {
+    uint32_t minimum_ms; /**< Smallest adaptive delay. */
+    uint32_t initial_ms; /**< Next priming delay. */
+    uint32_t maximum_ms; /**< Largest adaptive delay. */
+};
+/** Checked outcome of the exact account pair and positive caller ticket. */
+struct rptadv_echolink_exchange_receipt {
+    uint32_t struct_size; /**< Writable extent, at least 32 bytes. */
+    uint32_t abi_version; /**< One. */
+    uint64_t attempt; /**< Accepted ticket, zero on pre-admission refusal. */
+    uint64_t account_generation; /**< Original target binding. */
+    uint32_t outcome; /**< Empty=0, pending=1, exchanged=2, restored=3, uncertain=4, drained=5. */
+    uint32_t reserved; /**< Zero. */
+};
+/** Complete descriptor with optional trailing operations. */
 struct rptadv_echolink_descriptor_v1 {
     uint32_t struct_size; /**< Complete readable table size. */
     uint32_t abi_version; /**< One. */
@@ -387,11 +402,23 @@ struct rptadv_echolink_descriptor_v1 {
      * The observer remains valid after actual account/context destruction. */
     rptadv_echolink_status (*peer_egress_observer)(const struct rptadv_echolink_qso *,
         struct rptadv_echolink_egress_observer_v1 *);
+    /** Validate and stage the tuple on an unreserved dormant direct account. */
+    rptadv_echolink_status (*account_set_prepared_jitter)(struct rptadv_echolink_account *,
+        const struct rptadv_echolink_jitter_timing_ms *);
+    /** Begin or poll a ticket on this exact pair. Keep both handles through settlement.
+     * A higher ticket may reverse a confirmed exchange using its displaced snapshot.
+     * Stop the dormant side to finalize. Only target stop can drain unsettled work. */
+    rptadv_echolink_status (*account_exchange_prepared)(struct rptadv_echolink_account *,
+        struct rptadv_echolink_account *, uint64_t, struct rptadv_echolink_exchange_receipt *);
 };
 /** Minimum readable descriptor for the complete optional egress pair. */
 #define RPTADV_ECHOLINK_DESCRIPTOR_EGRESS_MIN_SIZE \
     (offsetof(struct rptadv_echolink_descriptor_v1, peer_egress_observer) + \
      sizeof(((struct rptadv_echolink_descriptor_v1 *)0)->peer_egress_observer))
+/** Minimum readable extent for the optional managed timing pair. */
+#define RPTADV_ECHOLINK_DESCRIPTOR_TIMING_MIN_SIZE \
+    (offsetof(struct rptadv_echolink_descriptor_v1, account_exchange_prepared) + \
+     sizeof(((struct rptadv_echolink_descriptor_v1 *)0)->account_exchange_prepared))
 /** Borrow the immutable table while the DSO remains loaded. */
 const struct rptadv_echolink_descriptor_v1 *rptadv_echolink_descriptor_v1(void);
 #ifdef __cplusplus

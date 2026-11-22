@@ -11,7 +11,7 @@ use std::{
     mem::size_of,
     net::{Ipv4Addr, SocketAddr, TcpListener, UdpSocket},
     ptr,
-    sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     thread,
     time::{Duration, Instant},
 };
@@ -32,11 +32,12 @@ fn wait(mut condition: impl FnMut() -> bool) {
     }
 }
 
-fn directory(listener: TcpListener) {
+fn directory(listener: TcpListener, remote: Ipv4Addr) {
+    let stations = format!("@@@\n1\nN0CALL\nTest peer\n123456\n{remote}\n+++\n");
     listener.set_nonblocking(true).unwrap();
     for (fields, reply) in [
         (4, b"OK".as_slice()),
-        (1, b"@@@\n1\nN0CALL\nTest peer\n123456\n127.0.0.2\n+++\n"),
+        (1, stations.as_bytes()),
         (3, b"OK"),
     ] {
         let mut socket = None;
@@ -84,13 +85,37 @@ struct Trace {
     connected: AtomicBool,
     sent: AtomicBool,
     failed: AtomicBool,
+    held: AtomicBool,
+    entered: AtomicBool,
+    end: AtomicU64,
+    decoded_turns: AtomicUsize,
+    block_pcm: AtomicBool,
+    retained: std::sync::Mutex<Option<(u64, Vec<f32>)>>,
+    resumed: AtomicBool,
+    expected_priming: AtomicU32,
+    primed: AtomicBool,
+    burst_finished: AtomicBool,
 }
 
-unsafe extern "C" fn audio(opaque: *mut c_void, _: u64, pcm: *const f32, count: usize, concealed: u32) -> usize {
+unsafe extern "C" fn audio(opaque: *mut c_void, start: u64, pcm: *const f32, count: usize, concealed: u32) -> usize {
     let trace = unsafe { &*opaque.cast::<Trace>() };
     if concealed == 0 && !pcm.is_null() && count != 0 {
         let input = unsafe { std::slice::from_raw_parts(pcm, count) };
+        if trace.block_pcm.load(Ordering::Acquire) {
+            let mut retained = trace.retained.lock().unwrap();
+            if retained.is_none() { *retained = Some((start, input.to_vec())); }
+            return 0;
+        }
+        if let Some((position, retained)) = trace.retained.lock().unwrap().take() {
+            if position != start || retained.as_slice() != input {
+                trace.failed.store(true, Ordering::Release);
+            }
+            trace.resumed.store(true, Ordering::Release);
+        }
         if input.iter().any(|x| x.is_finite() && x.abs() > 0.00001) {
+            let end = trace.end.swap(start + count as u64, Ordering::AcqRel);
+            if start < end { trace.failed.store(true, Ordering::Release); }
+            trace.decoded_turns.fetch_add(1, Ordering::Release);
             trace.samples.fetch_add(count, Ordering::Release);
         }
     }
@@ -103,6 +128,10 @@ unsafe extern "C" fn gap(_: *mut c_void, _: u64, count: u32) -> u32 {
 
 unsafe extern "C" fn step(opaque: *mut c_void) -> i32 {
     let trace = unsafe { &*opaque.cast::<Trace>() };
+    if trace.held.load(Ordering::Acquire) {
+        trace.entered.store(true, Ordering::Release);
+        while trace.held.load(Ordering::Acquire) { thread::park_timeout(Duration::from_millis(1)); }
+    }
     let api = unsafe { &*trace.api };
     let mut observation = PeerObservation {
         struct_size: size_of::<PeerObservation>() as u32,
@@ -118,11 +147,15 @@ unsafe extern "C" fn step(opaque: *mut c_void) -> i32 {
     };
     let mut read = ReadResult::default();
     let observed = unsafe { api.peer_observe.unwrap()(trace.qso, &mut observation) };
-    let received = unsafe { api.peer_read.unwrap()(trace.qso, 0, &sink, None, ptr::null_mut(), &mut read) };
+    let received = unsafe { api.peer_read.unwrap()(trace.qso, 1, &sink, None, ptr::null_mut(), &mut read) };
     if observed != Status::Ok || received != Status::Ok {
         trace.failed.store(true, Ordering::Release);
         return -1;
     }
+    if trace.expected_priming.load(Ordering::Acquire) == observation.jitter.delay_samples {
+        trace.primed.store(true, Ordering::Release);
+    }
+    if read.finish_pending != 0 || read.activity == 2 { trace.burst_finished.store(true, Ordering::Release); }
     let _ = trace.initial.compare_exchange(UNOBSERVED, observation.jitter.delay_samples, Ordering::AcqRel, Ordering::Acquire);
     if read.state == 1 && !trace.sent.load(Ordering::Acquire) {
         if trace.packet.get().is_none() {
@@ -168,6 +201,7 @@ struct Owners<'a> {
     context: *mut Context,
     account: *mut Account,
     qso: *mut Qso,
+    owns_context: bool,
     registration: *mut Registration,
     trace: Option<Box<Trace>>,
 }
@@ -193,7 +227,7 @@ impl Owners<'_> {
                 }
                 self.api.account_destroy.unwrap()(account);
             }
-            if !self.context.is_null() {
+            if self.owns_context && !self.context.is_null() {
                 self.api.context_destroy.unwrap()(std::mem::replace(&mut self.context, ptr::null_mut()));
             }
         }
@@ -209,7 +243,18 @@ impl Drop for Owners<'_> {
     }
 }
 
+struct ReleaseGate<'a>(&'a Trace);
+impl Drop for ReleaseGate<'_> {
+    fn drop(&mut self) { self.0.held.store(false, Ordering::Release); }
+}
+
 fn run(timing: Option<JitterTimingMs>) -> u32 {
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _ports = SERIAL.lock().unwrap();
+    run_on(timing, None)
+}
+
+fn run_on(timing: Option<JitterTimingMs>, shared_runtime: Option<*mut Context>) -> u32 {
     let selected = std::env::var_os("TASK70_ECHO_DSO");
     let library = std::sync::Arc::new(selected.as_ref().map(|name| unsafe { Library::new(name) }.unwrap()));
     let raw = if let Some(module) = library.as_ref() {
@@ -222,7 +267,7 @@ fn run(timing: Option<JitterTimingMs>) -> u32 {
     let prefix = unsafe { ptr::read_unaligned(raw.cast::<[u32; 2]>()) };
     assert!(prefix[0] as usize >= size_of::<Descriptor>() && prefix[1] == 1);
     let api = unsafe { &*raw };
-    let mut owners = Owners { api, library: std::sync::Arc::clone(&library), context: context::resource_context(api), account: ptr::null_mut(), qso: ptr::null_mut(), registration: ptr::null_mut(), trace: None };
+    let mut owners = Owners { api, library: std::sync::Arc::clone(&library), context: shared_runtime.unwrap_or_else(|| context::resource_context(api)), owns_context: shared_runtime.is_none(), account: ptr::null_mut(), qso: ptr::null_mut(), registration: ptr::null_mut(), trace: None };
     let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
     let dir = std::path::PathBuf::from(std::env::var_os("RPTADV_CODEC_DIR").unwrap());
     for path in selected.map(std::path::PathBuf::from).into_iter().chain([
@@ -237,13 +282,20 @@ fn run(timing: Option<JitterTimingMs>) -> u32 {
     }
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = listener.local_addr().unwrap().to_string();
-    let server = thread::spawn(move || directory(listener));
-    let remote_control = UdpSocket::bind("127.0.0.2:5199").unwrap();
-    let remote_audio = UdpSocket::bind("127.0.0.2:5198").unwrap();
+    let (local, remote) = if shared_runtime.is_some() {
+        (Ipv4Addr::new(127, 0, 0, 3), Ipv4Addr::new(127, 0, 0, 4))
+    } else {
+        (Ipv4Addr::LOCALHOST, Ipv4Addr::new(127, 0, 0, 2))
+    };
+    let server = thread::spawn(move || directory(listener, remote));
+    let remote_control = UdpSocket::bind((remote, 5199)).unwrap();
+    let remote_audio = UdpSocket::bind((remote, 5198)).unwrap();
     for socket in [&remote_control, &remote_audio] { socket.set_read_timeout(Some(WAIT)).unwrap(); }
     let servers = [settings_fixture::span(&endpoint)];
     let mut config = settings_fixture::settings("K1ABC-R", "Loopback", &servers, &[]);
     config.transport.audio_port = 5198;
+    let local_text = local.to_string();
+    config.transport.bind_address = settings_fixture::span(&local_text);
     let mut keys = settings_fixture::secrets("test-only");
     keys.proxy_password = ByteSpan::default();
     assert_eq!(unsafe { api.account_prepare.unwrap()(owners.context, &config, &keys, &mut owners.account) }, Status::Ok);
@@ -263,12 +315,13 @@ fn run(timing: Option<JitterTimingMs>) -> u32 {
     assert_eq!(identity.account_generation, account.generation);
     assert_eq!(identity.node_number, 123456);
     assert!(identity.qso_generation != 0);
-    owners.trace = Some(Box::new(Trace { api, qso: owners.qso, started, packet: Default::default(), initial: AtomicU32::new(UNOBSERVED), samples: AtomicUsize::new(0), connected: AtomicBool::new(false), sent: AtomicBool::new(false), failed: AtomicBool::new(false) }));
+    owners.trace = Some(Box::new(Trace { api, qso: owners.qso, started, packet: Default::default(), initial: AtomicU32::new(UNOBSERVED), samples: AtomicUsize::new(0), connected: AtomicBool::new(false), sent: AtomicBool::new(false), failed: AtomicBool::new(false), held: Default::default(), entered: Default::default(), end: Default::default(), decoded_turns: Default::default(), block_pcm: Default::default(), retained: Default::default(),
+        resumed: Default::default(), expected_priming: AtomicU32::new(UNOBSERVED), primed: Default::default(), burst_finished: Default::default() }));
     let trace = owners.trace.as_deref().unwrap();
     assert_eq!(unsafe { api.peer_attach.unwrap()(owners.context, owners.qso, Some(step), ptr::from_ref(trace).cast_mut().cast(), &mut owners.registration) }, Status::Ok);
     let mut bytes = [0_u8; 1024];
     let (n, source) = remote_control.recv_from(&mut bytes).unwrap();
-    assert_eq!(source, SocketAddr::from((Ipv4Addr::LOCALHOST, 5199)));
+    assert_eq!(source, SocketAddr::from((local, 5199)));
     assert!(matches!(parse_datagram(Channel::Control, &bytes[..n]), Ok(WirePacket::Control(ControlPacket::Sdes { callsign, .. })) if callsign == "K1ABC-R"));
     let reply = ControlPacket::Sdes { source: 123456, callsign: "N0CALL".into(), station_name: "Test peer".into(), speex: false };
     let n = write_control(&reply, &mut bytes).unwrap();
@@ -280,7 +333,7 @@ fn run(timing: Option<JitterTimingMs>) -> u32 {
         let (n, source) = remote_audio.recv_from(&mut bytes).unwrap();
         if matches!(parse_datagram(Channel::Audio, &bytes[..n]), Ok(WirePacket::Voice(_))) { break (n, source); }
     };
-    assert_eq!(source, SocketAddr::from((Ipv4Addr::LOCALHOST, 5198)));
+    assert_eq!(source, SocketAddr::from((local, 5198)));
     assert_eq!(n, 144);
     // Replay the real encoded payload at the remote station, with its own sequence/SSRC.
     bytes[8..12].copy_from_slice(&123456_u32.to_be_bytes());
@@ -290,6 +343,7 @@ fn run(timing: Option<JitterTimingMs>) -> u32 {
         thread::sleep(Duration::from_millis(80));
     }
     wait(|| trace.samples.load(Ordering::Acquire) >= 640 || trace.failed.load(Ordering::Acquire));
+    wait(|| trace.decoded_turns.load(Ordering::Acquire) >= 2);
     assert!(trace.connected.load(Ordering::Acquire) && !trace.failed.load(Ordering::Acquire));
     let initial = trace.initial.load(Ordering::Acquire);
     assert_ne!(initial, UNOBSERVED);
@@ -304,7 +358,37 @@ fn run(timing: Option<JitterTimingMs>) -> u32 {
         let mut receipt = ExchangeReceipt::default();
         assert_eq!(unsafe { exchange(owners.account, candidate, u64::MAX, &mut receipt) }, Status::Invalid);
         assert_eq!((receipt.attempt, receipt.outcome), (0, 0));
+        let mut sequence = 14_u16;
         for id in [u64::MAX - 1, u64::MAX] {
+            trace.resumed.store(false, Ordering::Release);
+            trace.block_pcm.store(true, Ordering::Release);
+            for _ in 0..4 {
+                bytes[2..4].copy_from_slice(&sequence.to_be_bytes());
+                sequence += 1;
+                remote_audio.send_to(&bytes[..n], source).unwrap();
+                thread::sleep(Duration::from_millis(80));
+            }
+            wait(|| trace.retained.lock().unwrap().is_some());
+            trace.entered.store(false, Ordering::Release);
+            trace.held.store(true, Ordering::Release);
+            let gate = ReleaseGate(trace);
+            unsafe { api.peer_wake.unwrap()(owners.registration) };
+            wait(|| trace.entered.load(Ordering::Acquire));
+            for _ in 0..4 {
+                let before = Instant::now();
+                assert_eq!(unsafe { exchange(owners.account, candidate, id, &mut receipt) }, Status::Pending);
+                assert!(before.elapsed() < Duration::from_millis(500));
+                assert_eq!((receipt.attempt, receipt.account_generation, receipt.outcome), (id, identity.account_generation, 1));
+            }
+            assert_eq!(unsafe { api.account_stop.unwrap()(candidate) }, Status::Full);
+            assert_eq!(unsafe { stage(candidate, &edited) }, Status::Full);
+            // The independent account must register, attach, exchange numbered GSM/PCM
+            // and log out on this same one-worker runtime while the first callback is held.
+            assert_eq!(run_on(None, Some(owners.context)), 1440);
+            assert!(trace.held.load(Ordering::Acquire));
+            assert_eq!(unsafe { exchange(owners.account, candidate, id, &mut receipt) }, Status::Pending);
+            println!("ONE_WORKER_INDEPENDENT_DIRECT_PCM_PENDING id={id}");
+            drop(gate);
             wait(|| {
                 let status = unsafe { exchange(owners.account, candidate, id, &mut receipt) };
                 if status == Status::Full { return false; }
@@ -325,13 +409,27 @@ fn run(timing: Option<JitterTimingMs>) -> u32 {
             assert_eq!((current.account_generation, current.qso_generation),
                        (identity.account_generation, identity.qso_generation));
             let before = trace.samples.load(Ordering::Acquire);
-            let start = if id == u64::MAX { 18 } else { 14 };
-            for seq in start..start + 4_u16 {
-                bytes[2..4].copy_from_slice(&seq.to_be_bytes());
+            trace.burst_finished.store(false, Ordering::Release);
+            trace.block_pcm.store(false, Ordering::Release);
+            unsafe { api.peer_wake.unwrap()(owners.registration) };
+            wait(|| trace.resumed.load(Ordering::Acquire));
+            wait(|| {
+                unsafe { api.peer_wake.unwrap()(owners.registration) };
+                trace.burst_finished.load(Ordering::Acquire)
+            });
+            let priming = if id == u64::MAX { timing.unwrap().initial_ms * 8 } else { edited.initial_ms * 8 };
+            trace.primed.store(false, Ordering::Release);
+            trace.expected_priming.store(priming, Ordering::Release);
+            for _ in 0..4 {
+                bytes[2..4].copy_from_slice(&sequence.to_be_bytes());
+                sequence += 1;
                 remote_audio.send_to(&bytes[..n], source).unwrap();
                 thread::sleep(Duration::from_millis(80));
             }
-            wait(|| trace.samples.load(Ordering::Acquire) > before);
+            wait(|| trace.samples.load(Ordering::Acquire) > before && trace.primed.load(Ordering::Acquire));
+            trace.expected_priming.store(UNOBSERVED, Ordering::Release);
+            assert!(!trace.failed.load(Ordering::Acquire));
+            println!("RETAINED_DIRECT_PCM_EXCHANGED id={id}");
         }
         assert_eq!(unsafe { api.account_stop.unwrap()(candidate) }, Status::Ok);
         unsafe { api.account_destroy.unwrap()(candidate) };
@@ -340,6 +438,7 @@ fn run(timing: Option<JitterTimingMs>) -> u32 {
     owners.close().expect("loopback provider teardown not confirmed");
     drop(owners);
     server.join().unwrap();
+    println!("CONFIRMED_STOP_DIRECT_PCM initial={initial}");
     initial
 }
 

@@ -22,6 +22,8 @@ use std::{
     time::{Duration, Instant},
 };
 mod diagnostics;
+mod exchange;
+pub(crate) use exchange::{account_exchange_prepared, account_set_prepared_jitter};
 mod peer;
 pub(crate) use diagnostics::account_observe;
 pub(crate) use peer::{
@@ -40,9 +42,15 @@ pub(crate) struct Account {
     resources: Option<Arc<Resources>>,
     // Account lifecycle only: never acquired by a provider or audio callback.
     operation: Mutex<()>,
-    state: Mutex<State>,
+    state: Arc<Mutex<State>>,
 }
 struct State {
+    lease: Option<Arc<exchange::Exchange>>,
+    legacy_busy: bool,
+    high_water: u64,
+    drain: Option<Status>,
+    // Retain the actual owners and loader on an unconfirmed terminal join.
+    undrained: Option<(Arc<Binding>, Vec<exchange::Member>)>,
     settings: Option<Arc<PreparedSettings>>,
     active: Option<Active>,
     generation: u64,
@@ -67,8 +75,11 @@ struct Binding {
     live: AtomicBool,
     // Transport recovery may restore availability, never the lifecycle gate above.
     available: AtomicBool,
-    // Attach/publication gate only; weak entries never prolong a QSO/runtime.
-    drivers: Mutex<Vec<Weak<crate::transport::driver::PeerDriver>>>,
+    // Joined registrations are pruned on attach. Retain every other actual join handle.
+    drivers: Mutex<Vec<exchange::Member>>,
+    epoch: arc_swap::ArcSwapOption<exchange::Epoch>,
+    changed: tokio::sync::Notify,
+    loss_epoch: std::sync::atomic::AtomicU64,
     first_failure: Mutex<Option<TransportFailure>>,
 }
 /// Only terminal transport events enter retained account-close diagnostics.
@@ -94,6 +105,7 @@ struct Peer {
     _lease: ConnectionLease,
     pending: Mutex<Option<peer::Prepared>>,
     serial: UnsafeCell<Option<peer::Serial>>,
+    witness: Arc<exchange::Witness>,
     created: Instant,
     transmit: Arc<crate::transport::egress::Lifetime>,
     // Fields drop in declaration order: codec/jitter contexts and sockets must
@@ -134,7 +146,22 @@ impl Callback {
     }
 }
 
+struct LegacyOperation<'a> {
+    account: &'a Account,
+    _lock: std::sync::MutexGuard<'a, ()>,
+}
+impl Drop for LegacyOperation<'_> {
+    fn drop(&mut self) {
+        self.account.state.lock().unwrap().legacy_busy = false;
+    }
+}
 impl Account {
+    fn legacy(&self) -> Result<LegacyOperation<'_>, Status> {
+        let lock = self.operation.lock().map_err(|_| Status::Failed)?;
+        self.state.lock().map_err(|_| Status::Failed)?.legacy_busy = true;
+        Ok(LegacyOperation { account: self, _lock: lock })
+    }
+
     pub(crate) fn new(
         runtime: Arc<Runtime>,
         resources: Option<Arc<Resources>>,
@@ -144,7 +171,12 @@ impl Account {
             runtime,
             resources,
             operation: Mutex::new(()),
-            state: Mutex::new(State {
+            state: Arc::new(Mutex::new(State {
+                lease: None,
+                legacy_busy: false,
+                high_water: 0,
+                drain: None,
+                undrained: None,
                 settings,
                 active: None,
                 generation: 0,
@@ -152,7 +184,7 @@ impl Account {
                 activated: false,
                 callback: None,
                 direct: Vec::new(),
-            }),
+            })),
         }
     }
 
@@ -226,6 +258,9 @@ impl Account {
             live: AtomicBool::new(true),
             available: AtomicBool::new(true),
             drivers: Mutex::new(Vec::new()),
+            epoch: Default::default(),
+            changed: Default::default(),
+            loss_epoch: Default::default(),
             first_failure: Mutex::new(None),
         });
         let (stop, stopping) = watch::channel(false);
@@ -247,9 +282,6 @@ impl Account {
             let mut drivers = active.binding.drivers.lock().unwrap();
             active.binding.live.store(false, Ordering::Release);
             std::mem::take(&mut *drivers)
-                .into_iter()
-                .filter_map(|driver| driver.upgrade())
-                .collect::<Vec<_>>()
         };
         active.stop.send_replace(true);
         let status = self.runtime.block_on(async {
@@ -261,8 +293,17 @@ impl Account {
                 Status::Failed
             }
         });
-        for driver in drivers {
-            driver.wait();
+        let mut status = status;
+        for member in &drivers {
+            if !member.driver.wait() || !member.witness.cleaned.load(Ordering::Acquire) {
+                status = Status::Failed;
+            }
+        }
+        if status != Status::Ok {
+            let mut state = self.state.lock().unwrap();
+            state.undrained = Some((active.binding, drivers));
+            state.drain = Some(status);
+            state.stopped = true;
         }
         status
     }
@@ -309,7 +350,7 @@ pub(crate) unsafe extern "C" fn account_activate(
     let Some(account) = (unsafe { account.cast::<Account>().as_ref() }) else {
         return Status::Invalid;
     };
-    let Ok(_operation) = account.operation.lock() else {
+    let Ok(_operation) = account.legacy() else {
         return Status::Failed;
     };
     let settings = {
@@ -319,6 +360,7 @@ pub(crate) unsafe extern "C" fn account_activate(
         if state.stopped {
             return Status::Closed;
         }
+        if state.lease.is_some() { return Status::Full; }
         if state.activated {
             return Status::Invalid;
         }
@@ -359,7 +401,7 @@ pub(crate) unsafe extern "C" fn account_reconfigure(
             Ok(next) => next,
             Err(status) => return status,
         };
-    let Ok(_operation) = account.operation.lock() else {
+    let Ok(_operation) = account.legacy() else {
         return Status::Failed;
     };
     account.apply_settings(next)
@@ -376,6 +418,11 @@ impl Account {
             if state.stopped {
                 return Status::Closed;
             }
+            if state.settings.as_ref().is_some_and(|s| s.timing.is_some())
+                || next.as_ref().is_some_and(|s| s.timing.is_some()) {
+                return Status::Invalid;
+            }
+            if state.lease.is_some() { return Status::Full; }
             (
                 state.settings.as_ref().map(Arc::clone),
                 state
@@ -401,7 +448,7 @@ impl Account {
                     .lock()
                     .unwrap()
                     .iter()
-                    .filter_map(Weak::upgrade)
+                    .map(|member| Arc::clone(&member.driver))
                     .collect();
                 for driver in drivers {
                     driver.wake();
@@ -462,7 +509,7 @@ pub(crate) unsafe extern "C" fn account_apply_prepared(
     } else {
         (prepared, target)
     };
-    let (Ok(_first), Ok(_second)) = (first.operation.lock(), second.operation.lock()) else {
+    let (Ok(_first), Ok(_second)) = (first.legacy(), second.legacy()) else {
         return Status::Failed;
     };
     let next = {
@@ -472,6 +519,8 @@ pub(crate) unsafe extern "C" fn account_apply_prepared(
         if state.stopped {
             return Status::Closed;
         }
+        if state.settings.as_ref().is_some_and(|s| s.timing.is_some()) { return Status::Invalid; }
+        if state.lease.is_some() { return Status::Full; }
         if state.activated || state.generation != 0 {
             return Status::Invalid;
         }
@@ -505,7 +554,9 @@ async fn bridge(
         match event {
             NetworkEvent::TransportReady => {
                 *binding.first_failure.lock().unwrap() = None;
+                let _gate = binding.drivers.lock().unwrap();
                 binding.available.store(true, Ordering::Release);
+                binding.changed.notify_one();
             }
             NetworkEvent::Pending(pending) => {
                 let Some(callback) = callback else {
@@ -570,7 +621,12 @@ impl Binding {
         if let Ok(mut first) = self.first_failure.lock() {
             first.get_or_insert(error);
         }
-        self.available.store(false, Ordering::Release);
+        {
+            let _gate = self.drivers.lock().unwrap();
+            self.available.store(false, Ordering::Release);
+            self.loss_epoch.fetch_add(1, Ordering::AcqRel);
+        }
+        self.changed.notify_one();
         if let Some(callback) = callback {
             callback.emit(
                 0,
@@ -590,24 +646,19 @@ pub(crate) unsafe extern "C" fn account_stop(account: *mut ffi::Account) -> Stat
     let Some(account) = (unsafe { account.cast::<Account>().as_ref() }) else {
         return Status::Invalid;
     };
-    let Ok(_operation) = account.operation.lock() else {
+    let Ok(_operation) = account.legacy() else {
         return Status::Failed;
     };
-    let active = {
-        let Ok(mut state) = account.state.lock() else {
-            return Status::Failed;
-        };
-        state.stopped = true;
-        state.active.take()
-    };
-    let Some(active) = active else {
-        return Status::Ok;
-    };
-    account.retire(active)
+    exchange::stop(account)
 }
 
 pub(crate) unsafe extern "C" fn account_destroy(account: *mut ffi::Account) {
-    if !account.is_null() && unsafe { account_stop(account) } == Status::Ok {
+    let Some(owner) = (unsafe { account.cast::<Account>().as_ref() }) else { return; };
+    if Handle::try_current().is_ok() { return; }
+    let Ok(operation) = owner.legacy() else { return; };
+    if owner.state.lock().is_ok_and(|s| s.lease.is_none() && s.undrained.is_none())
+        && exchange::stop(owner) == Status::Ok {
+        drop(operation);
         drop(unsafe { Box::from_raw(account.cast::<Account>()) });
     }
 }
@@ -669,6 +720,7 @@ impl Peer {
     }
 
     fn validate(&self) -> Status {
+        if self.binding.epoch.load().is_some() { return Status::Pending; }
         if !self.live()
             || self.created.elapsed()
                 >= Duration::from_millis(
