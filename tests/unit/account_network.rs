@@ -123,7 +123,7 @@ impl Harness {
         let (commands, input) = mpsc::channel(4);
         let (events, output) = mpsc::channel(4);
         let (stopping, stop) = watch::channel(false);
-        let (lifetime, ended) = watch::channel(false);
+        let terminal = Arc::new(TerminalFence::default());
         let sockets = Arc::new(
             DirectSockets::bind(
                 "127.0.0.1:0".parse().unwrap(),
@@ -135,7 +135,7 @@ impl Harness {
         let directory = super::super::directory::tests::at_token(0);
         Self {
             owner: Owner {
-                lifetime: NetworkLifetime(lifetime),
+                lifetime: NetworkLifetime(Arc::clone(&terminal)),
                 aprs_due: aprs::first_due(&settings),
                 aprs_work: None,
                 settings,
@@ -167,7 +167,7 @@ impl Harness {
                 directory: view,
                 commands,
                 stopping,
-                ended,
+                terminal,
             },
             events: output,
         }
@@ -479,7 +479,7 @@ async fn finite_directory_tokens_and_closed_commands_quiesce_without_network_wor
         let (events, mut output) = mpsc::channel(1);
         let (stopping, stop) = watch::channel(false);
         let owner = Owner {
-            lifetime: NetworkLifetime(watch::channel(false).0),
+            lifetime: NetworkLifetime(Arc::default()),
             aprs_due: aprs::first_due(&settings),
             aprs_work: None,
             settings,

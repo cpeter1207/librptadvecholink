@@ -24,7 +24,7 @@ use std::{
     io,
     net::SocketAddr,
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use tokio::{
@@ -211,7 +211,7 @@ pub struct NetworkControl {
     commands: mpsc::Sender<Command>,
     stopping: watch::Sender<bool>,
     /// A direct owner's terminal selection is ordered against receipt publication.
-    pub(crate) ended: watch::Receiver<bool>,
+    pub(crate) terminal: Arc<TerminalFence>,
 }
 
 impl AccountNetwork {
@@ -294,7 +294,7 @@ impl AccountNetwork {
         let (commands, receiver) = mpsc::channel(capacity);
         let (events, output) = mpsc::channel(capacity);
         let (stopping, stop) = watch::channel(false);
-        let (lifetime, ended) = watch::channel(false);
+        let terminal = Arc::new(TerminalFence::default());
         let retired = Arc::new(Notify::new());
         let direct = match &transport {
             Transport::Direct(sockets) => Some(Arc::clone(sockets)),
@@ -312,7 +312,7 @@ impl AccountNetwork {
             view: view.clone(),
             peers: BTreeMap::new(),
             pending_dials: BTreeMap::new(),
-            lifetime: NetworkLifetime(lifetime),
+            lifetime: NetworkLifetime(Arc::clone(&terminal)),
             commands: receiver,
             events,
             stop,
@@ -328,7 +328,7 @@ impl AccountNetwork {
                     directory: view,
                     commands,
                     stopping,
-                    ended,
+                    terminal,
                 },
                 task: Some(task),
                 direct,
@@ -494,13 +494,27 @@ async fn open_proxy(settings: Arc<PreparedSettings>) -> Result<ProxySession, Pro
     .unwrap_or(Err(ProxyError::Timeout))
 }
 
-// One generation owns the writer. Dropping an aborted task also closes admission
-// under the same write lock used for ordinary direct termination.
-struct NetworkLifetime(watch::Sender<bool>);
+/// A generation has one terminal transition and at most one pending exchange worker.
+#[derive(Default)]
+pub(crate) struct TerminalFence {
+    pub(crate) ended: Mutex<bool>,
+    pub(crate) changed: Notify,
+}
+
+// Only the network owner publishes the transition, including when its task is aborted.
+struct NetworkLifetime(Arc<TerminalFence>);
+
+impl NetworkLifetime {
+    fn end(&self) {
+        *self.0.ended.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        // A stored permit covers loss before the accepted worker starts waiting.
+        self.0.changed.notify_one();
+    }
+}
 
 impl Drop for NetworkLifetime {
     fn drop(&mut self) {
-        self.0.send_replace(true);
+        self.end();
     }
 }
 
@@ -677,7 +691,7 @@ impl Owner {
         // Linearize direct termination before returning the diagnostic event. The
         // bridge can be blocked indefinitely in an unrelated synchronous callback.
         if sockets.is_some() {
-            self.lifetime.0.send_replace(true);
+            self.lifetime.end();
         }
         terminal
     }
@@ -870,13 +884,9 @@ impl Owner {
             Command::DirectTerminalObservation => unreachable!("handled on connected direct owner"),
             #[cfg(test)]
             Command::HoldTerminalWriter(entered, release, done) => {
-                let mut released = false;
-                tokio::task::block_in_place(|| {
-                    self.lifetime.0.send_if_modified(|_| {
-                        released = entered.send(()).is_ok()
-                            && release.recv_timeout(Duration::from_secs(2)).is_ok();
-                        false // Hold the actual writer without publishing loss.
-                    });
+                let released = tokio::task::block_in_place(|| {
+                    let _writer = self.lifetime.0.ended.lock().unwrap();
+                    entered.send(()).is_ok() && release.recv_timeout(Duration::from_secs(2)).is_ok()
                 });
                 let _ = done.send(if released { Ok(()) } else { Err(NetworkError::Stopped) });
                 return;

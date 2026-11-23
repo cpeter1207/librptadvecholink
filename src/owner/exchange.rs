@@ -98,7 +98,9 @@ impl Exchange {
         let mut target = target.lock().unwrap();
         let mut candidate = candidate.lock().unwrap();
         let members = self.binding.drivers.lock().unwrap();
-        let ended = self.binding.control.ended.borrow();
+        let Ok(ended) = self.binding.control.terminal.ended.lock() else {
+            return false;
+        };
         if *ended
             || *self.stop.borrow()
             || !self.available()
@@ -354,7 +356,11 @@ pub(crate) unsafe extern "C" fn account_exchange_prepared(
     let Ok(members) = binding.drivers.try_lock() else {
         return Status::Full;
     };
-    let ended = binding.control.ended.borrow();
+    let ended = match binding.control.terminal.ended.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::WouldBlock) => return Status::Full,
+        Err(std::sync::TryLockError::Poisoned(_)) => return Status::Closed,
+    };
     if *ended
         || !binding.live.load(Ordering::Acquire)
         || !binding.available.load(Ordering::Acquire)
@@ -414,11 +420,16 @@ pub(crate) unsafe extern "C" fn account_exchange_prepared(
                 return;
             }
         }
-        let mut ended = work.binding.control.ended.clone();
+        // An inverse joins its predecessor before taking over as the sole waiter.
+        // The lifetime bit also covers loss while that predecessor was finishing.
+        if !matches!(work.binding.control.terminal.ended.lock(), Ok(ended) if !*ended) {
+            work.outcome.store(UNCERTAIN, Ordering::Release);
+            return;
+        }
         tokio::select! {
             biased;
             _ = stopping.changed() => {}
-            _ = ended.wait_for(|ended| *ended) => {
+            _ = work.binding.control.terminal.changed.notified() => {
                 work.outcome.store(UNCERTAIN, Ordering::Release);
             }
             () = work.work(forward, old) => {}
