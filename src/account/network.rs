@@ -179,6 +179,10 @@ enum Command {
     Accept(u64, DialReply),
     Remove(u32, u64),
     Observe(oneshot::Sender<Result<Observation, NetworkError>>),
+    Rebase(
+        Arc<PreparedSettings>,
+        oneshot::Sender<Result<(), NetworkError>>,
+    ),
     Reconfigure(
         Arc<PreparedSettings>,
         oneshot::Sender<Result<(), NetworkError>>,
@@ -200,6 +204,8 @@ pub struct NetworkControl {
     directory: DirectoryView,
     commands: mpsc::Sender<Command>,
     stopping: watch::Sender<bool>,
+    /// A direct owner's terminal selection is ordered against receipt publication.
+    pub(crate) ended: watch::Receiver<bool>,
 }
 
 impl AccountNetwork {
@@ -282,6 +288,7 @@ impl AccountNetwork {
         let (commands, receiver) = mpsc::channel(capacity);
         let (events, output) = mpsc::channel(capacity);
         let (stopping, stop) = watch::channel(false);
+        let (lifetime, ended) = watch::channel(false);
         let retired = Arc::new(Notify::new());
         let direct = match &transport {
             Transport::Direct(sockets) => Some(Arc::clone(sockets)),
@@ -299,6 +306,7 @@ impl AccountNetwork {
             view: view.clone(),
             peers: BTreeMap::new(),
             pending_dials: BTreeMap::new(),
+            lifetime: NetworkLifetime(lifetime),
             commands: receiver,
             events,
             stop,
@@ -314,6 +322,7 @@ impl AccountNetwork {
                     directory: view,
                     commands,
                     stopping,
+                    ended,
                 },
                 task: Some(task),
                 direct,
@@ -370,6 +379,15 @@ impl NetworkControl {
         &self,
         command: impl FnOnce(oneshot::Sender<Result<T, NetworkError>>) -> Command,
     ) -> Result<T, NetworkError> {
+        self.dispatch(command)?
+            .await
+            .map_err(|_| NetworkError::Stopped)?
+    }
+
+    fn dispatch<T>(
+        &self,
+        command: impl FnOnce(oneshot::Sender<Result<T, NetworkError>>) -> Command,
+    ) -> Result<oneshot::Receiver<Result<T, NetworkError>>, NetworkError> {
         if *self.stopping.borrow() {
             return Err(NetworkError::Stopped);
         }
@@ -380,7 +398,7 @@ impl NetworkControl {
                 mpsc::error::TrySendError::Full(_) => NetworkError::Full,
                 mpsc::error::TrySendError::Closed(_) => NetworkError::Stopped,
             })?;
-        receiver.await.map_err(|_| NetworkError::Stopped)?
+        Ok(receiver)
     }
 
     /// Request an outbound route through the fresh directory; never block an executor thread.
@@ -394,17 +412,15 @@ impl NetworkControl {
         &self,
         settings: Arc<PreparedSettings>,
     ) -> Result<oneshot::Receiver<Result<(), NetworkError>>, NetworkError> {
-        if *self.stopping.borrow() {
-            return Err(NetworkError::Stopped);
-        }
-        let (sender, reply) = oneshot::channel();
-        self.commands
-            .try_send(Command::Reconfigure(settings, sender))
-            .map_err(|error| match error {
-                mpsc::error::TrySendError::Full(_) => NetworkError::Full,
-                mpsc::error::TrySendError::Closed(_) => NetworkError::Stopped,
-            })?;
-        Ok(reply)
+        self.dispatch(|reply| Command::Reconfigure(settings, reply))
+    }
+
+    /// Replace only the backing of an equivalent policy on the actual network owner.
+    pub(crate) fn begin_rebase(
+        &self,
+        settings: Arc<PreparedSettings>,
+    ) -> Result<oneshot::Receiver<Result<(), NetworkError>>, NetworkError> {
+        self.dispatch(|reply| Command::Rebase(settings, reply))
     }
 
     /// Commit nonexclusive settings on this same bounded account owner. Existing
@@ -472,7 +488,18 @@ async fn open_proxy(settings: Arc<PreparedSettings>) -> Result<ProxySession, Pro
     .unwrap_or(Err(ProxyError::Timeout))
 }
 
+// One generation owns the writer. Dropping an aborted task also closes admission
+// under the same write lock used for ordinary direct termination.
+struct NetworkLifetime(watch::Sender<bool>);
+
+impl Drop for NetworkLifetime {
+    fn drop(&mut self) {
+        self.0.send_replace(true);
+    }
+}
+
 struct Owner {
+    lifetime: NetworkLifetime,
     aprs_due: Option<Instant>,
     aprs_work: Option<AprsWork>,
     settings: Arc<PreparedSettings>,
@@ -640,6 +667,11 @@ impl Owner {
             }
             // A permanently ready socket/command queue cannot monopolize the executor.
             tokio::task::yield_now().await;
+        }
+        // Linearize direct termination before returning the diagnostic event. The
+        // bridge can be blocked indefinitely in an unrelated synchronous callback.
+        if sockets.is_some() {
+            self.lifetime.0.send_replace(true);
         }
         terminal
     }
@@ -867,6 +899,18 @@ impl Owner {
                 if let Some(peer) = self.peers.remove(&(node, generation)) {
                     peer.stop();
                 }
+                return;
+            }
+            Command::Rebase(settings, reply) => {
+                let result = if self.settings.requires_handoff(&settings)
+                    || !self.settings.same_network_policy(&settings)
+                {
+                    Err(NetworkError::Invalid)
+                } else {
+                    self.settings = settings;
+                    Ok(())
+                };
+                let _ = reply.send(result);
                 return;
             }
             Command::Reconfigure(settings, reply) => {

@@ -16,7 +16,8 @@ pub(super) struct Epoch {
     pub(super) settings: Arc<PreparedSettings>,
 }
 struct Ack {
-    epoch: Arc<Epoch>,
+    // Identity survives cleanup without owning the displaced settings.
+    epoch: Weak<Epoch>,
     applied: bool,
 }
 #[derive(Default)]
@@ -32,7 +33,7 @@ impl Witness {
 
     pub(super) fn record(&self, epoch: &Arc<Epoch>, applied: bool) {
         self.ack.store(Some(Arc::new(Ack {
-            epoch: epoch.clone(),
+            epoch: Arc::downgrade(epoch),
             applied,
         })));
     }
@@ -43,7 +44,7 @@ impl Witness {
         self.ack
             .load()
             .as_ref()
-            .filter(|ack| Arc::ptr_eq(&ack.epoch, epoch))
+            .filter(|ack| ptr::eq(ack.epoch.as_ptr(), Arc::as_ptr(epoch)))
             .map(|ack| ack.applied)
     }
 }
@@ -97,7 +98,9 @@ impl Exchange {
         let mut target = target.lock().unwrap();
         let mut candidate = candidate.lock().unwrap();
         let members = self.binding.drivers.lock().unwrap();
-        if *self.stop.borrow()
+        let ended = self.binding.control.ended.borrow();
+        if *ended
+            || *self.stop.borrow()
             || !self.available()
             || !target.lease.as_ref().is_some_and(|p| ptr::eq(&**p, self))
             || !candidate
@@ -125,6 +128,7 @@ impl Exchange {
         candidate.settings = Some(other);
         self.binding.epoch.store(None);
         self.outcome.store(disposition, Ordering::Release);
+        drop(ended);
         true
     }
 
@@ -158,24 +162,23 @@ impl Exchange {
     }
     async fn work(&self, forward: Arc<Epoch>, old: Arc<PreparedSettings>) {
         let next = forward.settings.clone();
-        let mut network_may_have_changed = false;
-        let network_ok = if old.same_network_policy(&next) {
-            true
-        } else {
-            match self.binding.control.begin_reconfigure(next.clone()) {
-                Err(_) => false,
-                Ok(reply) => match reply.await {
-                    Ok(Ok(())) => {
-                        network_may_have_changed = true;
-                        true
-                    }
-                    Ok(Err(_)) => false, // Native owner rejects before its first mutation.
-                    Err(_) => {
-                        network_may_have_changed = true;
-                        false
-                    }
-                },
+        let equivalent = old.same_network_policy(&next);
+        let update = |settings| {
+            if equivalent {
+                self.binding.control.begin_rebase(settings)
+            } else {
+                self.binding.control.begin_reconfigure(settings)
             }
+        };
+        let (network_ok, network_may_have_changed) = match update(next.clone()) {
+            Err(_) => (false, false), // Refused before enqueue.
+            Ok(reply) => match reply.await {
+                Ok(Ok(())) => (true, true),
+                // A refused rebase means the owner's actual policy disagrees
+                // with our basis. Require its acknowledgement of restoration.
+                Ok(Err(_)) => (false, equivalent),
+                Err(_) => (false, true), // Lost reply after dispatch.
+            },
         };
         if network_ok
             && self.owners(&forward, false).await
@@ -197,7 +200,7 @@ impl Exchange {
             }
         }
         let network_restored = !network_may_have_changed
-            || match self.binding.control.begin_reconfigure(old) {
+            || match update(old) {
                 Ok(reply) => matches!(reply.await, Ok(Ok(()))),
                 Err(_) => false,
             };
@@ -351,7 +354,9 @@ pub(crate) unsafe extern "C" fn account_exchange_prepared(
     let Ok(members) = binding.drivers.try_lock() else {
         return Status::Full;
     };
-    if !binding.live.load(Ordering::Acquire)
+    let ended = binding.control.ended.borrow();
+    if *ended
+        || !binding.live.load(Ordering::Acquire)
         || !binding.available.load(Ordering::Acquire)
         || ts.generation != binding.generation
         || !Arc::ptr_eq(old, &binding.current.load_full())
@@ -382,6 +387,7 @@ pub(crate) unsafe extern "C" fn account_exchange_prepared(
     ts.lease = Some(pair.clone());
     cs.lease = Some(pair.clone());
     binding.epoch.store(Some(forward.clone()));
+    drop(ended);
     for member in members.iter() {
         member.driver.wake();
     }
@@ -408,9 +414,13 @@ pub(crate) unsafe extern "C" fn account_exchange_prepared(
                 return;
             }
         }
+        let mut ended = work.binding.control.ended.clone();
         tokio::select! {
             biased;
             _ = stopping.changed() => {}
+            _ = ended.wait_for(|ended| *ended) => {
+                work.outcome.store(UNCERTAIN, Ordering::Release);
+            }
             () = work.work(forward, old) => {}
         }
     }));
