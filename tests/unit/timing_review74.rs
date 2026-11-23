@@ -1,0 +1,467 @@
+//! Timing contract checks through owned in-process accounts and serial QSOs.
+use super::*;
+use crate::owner::{Account, exchange::Epoch};
+use std::sync::atomic::{AtomicBool, AtomicU32};
+
+fn tuple(initial_ms: u32) -> ffi::JitterTimingMs {
+    ffi::JitterTimingMs { minimum_ms: 20, initial_ms, maximum_ms: 100 }
+}
+
+fn target(f: &DirectPeer) -> &Account {
+    unsafe { &*f.account.cast::<Account>() }
+}
+
+fn observe(f: &DirectPeer) -> crate::account::network::Observation {
+    let owner = target(f);
+    let binding = owner.binding().unwrap();
+    owner.runtime.block_on(binding.control.observe()).unwrap()
+}
+
+fn candidate(
+    f: &DirectPeer,
+    initial: u32,
+    refresh: u32,
+    aprs: &str,
+    inactive_proxy: &str,
+) -> *mut ffi::Account {
+    let base = target(f).binding().unwrap().current.load_full();
+    let mut config = unsafe { ptr::read(base.as_abi()) };
+    config.policy.directory_refresh_ms = refresh;
+    config.aprs_server = span(aprs);
+    let mut secret = secrets("fixture-password");
+    secret.proxy_password = span(inactive_proxy);
+    let mut result = ptr::null_mut();
+    assert_eq!(unsafe {
+        f.api.account_prepare.unwrap()(f.context, &config, &secret, &mut result)
+    }, Status::Ok);
+    assert_eq!(unsafe { f.api.account_set_prepared_jitter.unwrap()(result, &tuple(initial)) }, Status::Ok);
+    result
+}
+
+fn poll(f: &DirectPeer, other: *mut ffi::Account, id: u64) -> (Status, u64, u64, u32) {
+    let mut receipt = ffi::ExchangeReceipt::default();
+    let status = unsafe { f.api.account_exchange_prepared.unwrap()(f.account, other, id, &mut receipt) };
+    (status, receipt.attempt, receipt.account_generation, receipt.outcome)
+}
+
+fn expect_receipt(f: &DirectPeer, other: *mut ffi::Account, id: u64, status: Status, outcome: u32) {
+    let generation = target(f).state.lock().unwrap().generation;
+    assert!(proxy_login::wait(|| poll(f, other, id) == (status, id, generation, outcome)));
+}
+
+fn finalize(f: &DirectPeer, other: *mut ffi::Account) {
+    let owner = unsafe { &*other.cast::<Account>() };
+    let released = Arc::downgrade(&owner.state);
+    assert_eq!(unsafe { f.api.account_stop.unwrap()(other) }, Status::Ok);
+    unsafe { f.api.account_destroy.unwrap()(other) };
+    assert_eq!(released.strong_count(), 0);
+}
+
+fn finish(f: DirectPeer) {
+    let released = Arc::downgrade(&target(&f).state);
+    assert_eq!(unsafe { f.api.account_stop.unwrap()(f.account) }, Status::Ok);
+    drop(f); // Joins the directory fixture after the acknowledged logout and account stop.
+    assert_eq!(released.strong_count(), 0);
+}
+
+struct Step {
+    api: &'static ffi::Descriptor,
+    qso: *mut ffi::Qso,
+    hold: AtomicBool,
+    parked: AtomicBool,
+    failed: AtomicBool,
+    delay: AtomicU32,
+}
+
+unsafe extern "C" fn sample(context: *mut c_void) -> i32 {
+    let step = unsafe { &*context.cast::<Step>() };
+    let mut out = ffi::PeerObservation {
+        struct_size: size_of::<ffi::PeerObservation>() as u32,
+        abi_version: 1,
+        ..Default::default()
+    };
+    if unsafe { step.api.peer_observe.unwrap()(step.qso, &mut out) } != Status::Ok {
+        step.failed.store(true, Ordering::Release);
+        return -1;
+    }
+    step.delay.store(out.jitter.delay_samples, Ordering::Release);
+    if step.hold.load(Ordering::Acquire) {
+        step.parked.store(true, Ordering::Release);
+        if !proxy_login::wait(|| !step.hold.load(Ordering::Acquire)) {
+            step.failed.store(true, Ordering::Release);
+            return -1;
+        }
+        step.parked.store(false, Ordering::Release);
+    }
+    0
+}
+
+struct Station {
+    step: Option<Box<Step>>,
+    reg: *mut ffi::Registration,
+}
+
+impl Station {
+    fn dial(f: &DirectPeer, node: u32, hold: bool) -> Self {
+        let mut qso = ptr::null_mut();
+        assert_eq!(unsafe { f.api.dial.unwrap()(f.account, node, &mut qso) }, Status::Ok);
+        Self {
+            step: Some(Box::new(Step {
+                api: f.api, qso, hold: AtomicBool::new(hold), parked: Default::default(),
+                failed: Default::default(), delay: AtomicU32::new(u32::MAX),
+            })),
+            reg: ptr::null_mut(),
+        }
+    }
+
+    fn step(&self) -> &Step { self.step.as_deref().unwrap() }
+
+    fn attach(&mut self, f: &DirectPeer) -> Status {
+        assert!(self.reg.is_null());
+        let opaque = ptr::from_ref(self.step()).cast_mut().cast();
+        unsafe { f.api.peer_attach.unwrap()(f.context, self.step().qso, Some(sample), opaque, &mut self.reg) }
+    }
+
+    fn peer(&self) -> &Peer {
+        unsafe { &*self.step().qso.cast::<Peer>() }
+    }
+
+    fn release(&self) { self.step().hold.store(false, Ordering::Release); }
+
+    fn park(&self) {
+        self.step().hold.store(true, Ordering::Release);
+        unsafe { self.step().api.peer_wake.unwrap()(self.reg) };
+        assert!(proxy_login::wait(|| self.step().parked.load(Ordering::Acquire)));
+    }
+
+    fn wait_delay(&self, delay: u32) {
+        assert!(proxy_login::wait(|| self.step().delay.load(Ordering::Acquire) == delay));
+    }
+
+    fn teardown(&mut self) -> bool {
+        self.release();
+        let step = self.step.take().unwrap();
+        let mut peer = None;
+        if !self.reg.is_null() {
+            let registration = unsafe { &*self.reg.cast::<Registration>() };
+            let driver = registration.driver.clone();
+            let witness = registration.peer.witness.clone();
+            peer = Some(Arc::downgrade(&registration.peer));
+            unsafe { step.api.peer_detach.unwrap()(self.reg) };
+            self.reg = ptr::null_mut();
+            if !driver.joined() || !witness.cleaned.load(Ordering::Acquire) {
+                // An unconfirmed callback retains its storage and caller-owned QSO.
+                std::mem::forget(step);
+                return false;
+            }
+        }
+        unsafe { step.api.peer_destroy.unwrap()(step.qso) };
+        peer.is_none_or(|p| p.strong_count() == 0) && !step.failed.load(Ordering::Acquire)
+    }
+
+    fn close(mut self) {
+        assert!(self.teardown(), "serial owner disposal unconfirmed");
+    }
+}
+
+impl Drop for Station {
+    fn drop(&mut self) {
+        if self.step.is_some() && !self.teardown() {
+            eprintln!("serial owner disposal unconfirmed");
+        }
+    }
+}
+
+#[test]
+fn cleaned_peer_releases_displaced_backing_after_inverse() {
+    let f = DirectPeer::registered(false, Some(tuple(40)), false);
+    let binding = target(&f).binding().unwrap();
+    let b = candidate(&f, 80, 240_000, "", "unused-B");
+    let mut station = Station::dial(&f, 123456, false);
+    assert_eq!(station.attach(&f), Status::Ok);
+    station.wait_delay(320);
+    expect_receipt(&f, b, 1, Status::Ok, 2);
+    station.wait_delay(640);
+    let released = binding.current.load_full().backing_released_probe();
+    station.close();
+    assert!(proxy_login::wait(|| observe(&f).admitted == 0));
+    expect_receipt(&f, b, 2, Status::Ok, 2);
+    finalize(&f, b);
+    assert!(Arc::ptr_eq(&binding.current.load_full(), &binding.settings));
+    assert!(observe(&f).fresh);
+    let expired_while_live = released();
+    finish(f);
+    println!("CLEANED_BACKING_CLOSED expired_while_live={expired_while_live}");
+    assert!(expired_while_live, "cleaned QSO retained displaced backing after finalization");
+}
+
+#[test]
+fn equivalent_network_inputs_release_noninitial_backing_without_restart() {
+    let f = DirectPeer::registered(false, Some(tuple(40)), false);
+    let binding = target(&f).binding().unwrap();
+    let local = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let endpoint = local.local_addr().unwrap().to_string();
+    let b = candidate(&f, 60, 241_000, &endpoint, "unused-B");
+    expect_receipt(&f, b, 1, Status::Ok, 2);
+    let released = binding.current.load_full().backing_released_probe();
+    finalize(&f, b);
+    let before = observe(&f);
+    assert!(before.fresh && before.directory.registered && before.aprs_due.is_some());
+    assert_eq!((before.admitted, before.pending, before.route_policy_updates), (0, 0, 1));
+    let c = candidate(&f, 80, 241_000, &endpoint, "");
+    expect_receipt(&f, c, 2, Status::Ok, 2);
+    finalize(&f, c);
+    let after = observe(&f);
+    assert!(after.fresh && after.directory.registered);
+    assert_eq!(after.aprs_due, before.aprs_due);
+    assert_eq!(after.directory.operations, before.directory.operations);
+    assert_eq!(after.route_policy_updates, before.route_policy_updates);
+    assert_eq!((after.admitted, after.pending), (0, 0));
+    assert_eq!(binding.current.load().timing.unwrap().initial_ms, 80);
+    let expired_while_live = released();
+    finish(f);
+    println!("NETWORK_BACKING_CLOSED expired_while_live={expired_while_live}");
+    assert!(expired_while_live, "equivalent edit retained superseded noninitial network backing");
+}
+
+#[test]
+fn membership_fence_preserves_unconsumed_attach_and_rejects_old_generation_ack() {
+    let f = DirectPeer::registered(false, Some(tuple(40)), true);
+    let binding = target(&f).binding().unwrap();
+    let mut first = Station::dial(&f, 123456, true);
+    let mut late = Station::dial(&f, 123457, false);
+    let retired_generation = first.peer().generation;
+    assert_eq!(first.attach(&f), Status::Ok);
+    first.park();
+    first.wait_delay(320);
+    let c = candidate(&f, 80, 240_000, "", "");
+    expect_receipt(&f, c, 1, Status::Pending, 1);
+    let old = binding.epoch.load_full().unwrap();
+    let unconsumed = late.step().qso;
+    assert_eq!(late.attach(&f), Status::Pending);
+    assert!(late.reg.is_null());
+    assert!(late.peer().pending.lock().unwrap().is_some());
+    assert!(first.peer().witness.observed_for_test(&old).is_none());
+    first.release();
+    expect_receipt(&f, c, 1, Status::Ok, 2);
+    first.wait_delay(640);
+    let retired_witness = first.peer().witness.clone();
+    assert_eq!(retired_witness.observed_for_test(&old), Some(true));
+    assert_eq!(late.step().qso, unconsumed);
+    assert_eq!(late.attach(&f), Status::Ok);
+    late.wait_delay(640);
+    first.close();
+    assert!(proxy_login::wait(|| observe(&f).admitted == 1));
+    let mut replacement = Station::dial(&f, 123456, true);
+    assert_ne!(replacement.peer().generation, retired_generation);
+    assert_eq!(replacement.attach(&f), Status::Ok);
+    replacement.park();
+    replacement.wait_delay(640);
+    expect_receipt(&f, c, 2, Status::Pending, 1);
+    let inverse = binding.epoch.load_full().unwrap();
+    assert!(!Arc::ptr_eq(&old, &inverse));
+    // An acknowledgement on the retired member identity cannot count for its
+    // replacement. Its actual old forward epoch cannot count there either.
+    assert!(!Arc::ptr_eq(&retired_witness, &replacement.peer().witness));
+    retired_witness.record(&inverse, true);
+    replacement.peer().witness.record(&old, true);
+    binding.changed.notify_one();
+    late.wait_delay(320);
+    assert_eq!(late.peer().witness.observed_for_test(&inverse), Some(true));
+    assert_eq!(replacement.peer().witness.observed_for_test(&inverse), None);
+    expect_receipt(&f, c, 2, Status::Pending, 1);
+    replacement.release();
+    expect_receipt(&f, c, 2, Status::Ok, 2);
+    replacement.wait_delay(320);
+    late.close();
+    replacement.close();
+    finalize(&f, c);
+    finish(f);
+    println!("MEMBERSHIP_CLOSED retry_initial=640 stale_inverse_credit=false restored=320");
+}
+
+#[test]
+fn compensation_waits_for_both_divergent_serial_owners() {
+    let f = DirectPeer::registered(false, Some(tuple(40)), true);
+    let binding = target(&f).binding().unwrap();
+    let mut applied = Station::dial(&f, 123456, false);
+    let mut held = Station::dial(&f, 123457, true);
+    assert_eq!(applied.attach(&f), Status::Ok);
+    assert_eq!(held.attach(&f), Status::Ok);
+    held.park();
+    applied.wait_delay(320);
+    held.wait_delay(320);
+    let c = candidate(&f, 80, 240_000, "", "");
+    expect_receipt(&f, c, 1, Status::Pending, 1);
+    let forward = binding.epoch.load_full().unwrap();
+    applied.wait_delay(640);
+    applied.park();
+    assert_eq!(applied.peer().witness.observed_for_test(&forward), Some(true));
+    assert_eq!(held.peer().witness.observed_for_test(&forward), None);
+    // A controlled negative witness requests compensation. The first peer has
+    // actually applied 80 ms and both restore acknowledgements must be fresh.
+    held.peer().witness.record(&forward, false);
+    binding.changed.notify_one();
+    let mut restore: Option<Arc<Epoch>> = None;
+    assert!(proxy_login::wait(|| {
+        restore = binding.epoch.load_full().filter(|e| !Arc::ptr_eq(e, &forward));
+        restore.is_some()
+    }));
+    let restore = restore.unwrap();
+    held.release();
+    assert!(proxy_login::wait(|| held.peer().witness.observed_for_test(&restore) == Some(true)));
+    assert_eq!(applied.peer().witness.observed_for_test(&restore), None);
+    expect_receipt(&f, c, 1, Status::Pending, 1);
+    applied.release();
+    expect_receipt(&f, c, 1, Status::Failed, 3);
+    applied.wait_delay(320);
+    held.wait_delay(320);
+    assert_eq!(applied.peer().witness.observed_for_test(&restore), Some(true));
+    held.close();
+    applied.close();
+    finalize(&f, c);
+    finish(f);
+    println!("DIVERGENT_CLOSED applied=640 held=320 restored=320 receipt=3");
+}
+
+struct Bridge {
+    held: AtomicBool,
+    hold_terminal: AtomicBool,
+    entered: AtomicBool,
+    terminal_delivered: AtomicBool,
+    expired: AtomicBool,
+}
+
+unsafe extern "C" fn event(context: *mut c_void, event: *const ffi::Event) {
+    let bridge = unsafe { &*context.cast::<Bridge>() };
+    let event = unsafe { &*event };
+    if event.kind != 0 { return; }
+    if event.status == Status::Failed {
+        bridge.terminal_delivered.store(true, Ordering::Release);
+    }
+    let gate = if event.status == Status::Ok {
+        bridge.entered.store(true, Ordering::Release);
+        &bridge.held
+    } else if event.status == Status::Failed {
+        &bridge.hold_terminal
+    } else {
+        return;
+    };
+    if gate.load(Ordering::Acquire) {
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while gate.load(Ordering::Acquire) {
+            if Instant::now() >= deadline {
+                bridge.expired.store(true, Ordering::Release);
+                return;
+            }
+            std::thread::park_timeout(Duration::from_millis(1));
+        }
+    }
+}
+
+fn terminal_observation_case(after_begin: bool, network_edit: bool) {
+    use crate::account::network::{NetworkError, test_support};
+    let bridge = Arc::new(Bridge {
+        held: AtomicBool::new(true), entered: Default::default(),
+        hold_terminal: AtomicBool::new(after_begin),
+        terminal_delivered: Default::default(), expired: Default::default(),
+    });
+    // The host's raw callback lease survives an unconfirmed account teardown.
+    let callback_owner = Arc::into_raw(Arc::clone(&bridge));
+    let f = DirectPeer::registered_with_callback(
+        false, Some(tuple(40)), false, Some(event), callback_owner.cast_mut().cast(),
+    );
+    struct Release<'a>(&'a Bridge);
+    impl Drop for Release<'_> {
+        fn drop(&mut self) {
+            self.0.held.store(false, Ordering::Release);
+            self.0.hold_terminal.store(false, Ordering::Release);
+        }
+    }
+    let guard = Release(&bridge);
+    assert!(proxy_login::wait(|| bridge.entered.load(Ordering::Acquire)));
+    let binding = target(&f).binding().unwrap();
+    let generation = binding.generation;
+    let c = candidate(&f, 80, if network_edit { 241_000 } else { 240_000 }, "", "");
+    let station = if after_begin {
+        let mut station = Station::dial(&f, 123456, true);
+        assert_eq!(station.attach(&f), Status::Ok);
+        station.park();
+        expect_receipt(&f, c, 17, Status::Pending, 1);
+        Some(station)
+    } else {
+        assert_eq!(observe(&f).admitted, 0);
+        None
+    };
+    test_support::observe_direct_terminal(&binding.control);
+    assert!(proxy_login::wait(|| test_support::owner_commands_closed(&binding.control)));
+    assert!(matches!(
+        target(&f).runtime.block_on(binding.control.observe()), Err(NetworkError::Stopped)
+    ));
+    if network_edit {
+        let peerless = unsafe { &*c.cast::<Account>() };
+        let settings = peerless.state.lock().unwrap().settings.clone().unwrap();
+        assert!(matches!(binding.control.begin_reconfigure(settings), Err(NetworkError::Stopped)));
+    }
+    if let Some(station) = station {
+        station.close(); // Real detach, owner cleanup and driver join after the network closure.
+    }
+    let mut result = (Status::Pending, 0, 0, 1);
+    assert!(proxy_login::wait(|| {
+        result = poll(&f, c, 17);
+        !matches!(result.0, Status::Full | Status::Pending)
+    }));
+    assert!(bridge.held.load(Ordering::Acquire));
+    assert!(!bridge.expired.load(Ordering::Acquire));
+    assert!(!bridge.terminal_delivered.load(Ordering::Acquire));
+    if result.3 == 4 {
+        assert_eq!(unsafe { f.api.account_stop.unwrap()(c) }, Status::Full);
+    }
+    bridge.held.store(false, Ordering::Release);
+    assert!(proxy_login::wait(|| bridge.terminal_delivered.load(Ordering::Acquire)));
+    if after_begin {
+        let stop = f.api.account_stop.unwrap();
+        let address = f.account.addr();
+        std::thread::scope(|scope| {
+            let stopped = scope.spawn(move || unsafe { stop(address as *mut ffi::Account) });
+            let release_on_exit = Release(&bridge);
+            assert!(proxy_login::wait(|| target(&f).state.lock().unwrap().stopped));
+            assert!(!stopped.is_finished() && !bridge.expired.load(Ordering::Acquire));
+            assert!(proxy_login::wait(|| poll(&f, c, 17) == result));
+            drop(release_on_exit);
+            assert_eq!(stopped.join().unwrap(), Status::Ok);
+        });
+    } else {
+        assert_eq!(unsafe { f.api.account_stop.unwrap()(f.account) }, Status::Ok);
+    }
+    drop(guard);
+    let drained = poll(&f, c, 17);
+    finalize(&f, c);
+    finish(f);
+    drop(unsafe { Arc::from_raw(callback_owner) });
+    println!("OWNER_TERMINAL_CLOSED after_begin={after_begin} network_edit={network_edit} before={result:?} after={drained:?}");
+    if after_begin {
+        assert_eq!(
+            (result, drained),
+            ((Status::Failed, 17, generation, 4), (Status::Closed, 17, generation, 5)),
+            "accepted receipt must remain unsettled until actual drain"
+        );
+    } else {
+        assert_eq!(result, (Status::Closed, 0, 0, 0), "terminal owner must refuse before reservation");
+    }
+}
+
+#[test]
+fn terminal_owner_refuses_peerless_timing_before_bridge_delivery() {
+    terminal_observation_case(false, false);
+}
+
+#[test]
+fn terminal_owner_refuses_closed_network_coedit_before_bridge_delivery() {
+    terminal_observation_case(false, true);
+}
+
+#[test]
+fn terminal_owner_prevents_settlement_after_pending_before_bridge_delivery() {
+    terminal_observation_case(true, false);
+}

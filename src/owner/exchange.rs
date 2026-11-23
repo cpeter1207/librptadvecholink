@@ -25,6 +25,11 @@ pub(super) struct Witness {
     pub(super) cleaned: AtomicBool,
 }
 impl Witness {
+    #[cfg(test)]
+    pub(super) fn observed_for_test(&self, epoch: &Arc<Epoch>) -> Option<bool> {
+        self.result(epoch)
+    }
+
     pub(super) fn record(&self, epoch: &Arc<Epoch>, applied: bool) {
         self.ack.store(Some(Arc::new(Ack {
             epoch: epoch.clone(),

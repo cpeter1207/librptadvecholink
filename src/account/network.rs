@@ -87,6 +87,10 @@ pub enum PeerTransport {
 /// bodies, payload bytes or admission authority are exported.
 #[derive(Clone, Copy, Debug)]
 pub struct Observation {
+    #[cfg(test)]
+    pub(crate) aprs_due: Option<Instant>,
+    #[cfg(test)]
+    pub(crate) route_policy_updates: usize,
     /// Registration/refresh state, independent of existing QSO liveness.
     pub directory: super::directory::Observation,
     /// Last complete directory publication remains within its allowed age.
@@ -169,6 +173,8 @@ struct PendingDial {
 }
 
 enum Command {
+    #[cfg(test)]
+    DirectTerminalObservation,
     Dial(u32, DialReply),
     Accept(u64, DialReply),
     Remove(u32, u64),
@@ -504,6 +510,10 @@ impl Owner {
             Transport::Proxy(session) => Some(session.output().observe()),
         };
         Observation {
+            #[cfg(test)]
+            aprs_due: self.aprs_due,
+            #[cfg(test)]
+            route_policy_updates: self.coordinator.router().policy_updates,
             directory: self.directory.observe(now),
             fresh: self.snapshot.require_fresh(now).is_ok(),
             snapshot_age_ms: self.snapshot.age_ms(now),
@@ -566,6 +576,12 @@ impl Owner {
                 _ = self.stop.changed() => break,
                 _ = self.retired.notified() => self.reap_retired(),
                 command = self.commands.recv() => match command {
+                    #[cfg(test)]
+                    Some(Command::DirectTerminalObservation) => {
+                        assert!(matches!(self.transport, Transport::Direct(_)));
+                        terminal = Some(NetworkEvent::TransportLost(io::ErrorKind::Other));
+                        break;
+                    }
                     Some(command) => self.command(command),
                     None => break,
                 },
@@ -812,6 +828,8 @@ impl Owner {
             }
         }
         let (connection, reply) = match command {
+            #[cfg(test)]
+            Command::DirectTerminalObservation => unreachable!("handled on connected direct owner"),
             Command::Dial(node, reply) => {
                 let now = Instant::now();
                 let result = if self.pending_dials.contains_key(&node) {
@@ -1002,6 +1020,15 @@ fn directory_policy(settings: &PreparedSettings) -> DirectoryPolicy {
 
 #[cfg(test)]
 pub(crate) mod test_support {
+    /// Supply a synthetic terminal observation on the isolated test owner's command channel.
+    pub(crate) fn observe_direct_terminal(control: &super::NetworkControl) {
+        assert!(control.commands.try_send(super::Command::DirectTerminalObservation).is_ok());
+    }
+
+    pub(crate) fn owner_commands_closed(control: &super::NetworkControl) -> bool {
+        control.commands.is_closed()
+    }
+
     /// Cancel only a fixture's actual owner task to exercise join-failure cleanup.
     pub(crate) fn abort_owner(network: &super::AccountNetwork) {
         network.task.as_ref().unwrap().abort();

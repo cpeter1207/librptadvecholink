@@ -219,6 +219,12 @@ impl PreparedSettings {
         entries.iter().map(|span| self.known(*span))
     }
 
+    #[cfg(test)]
+    pub(crate) fn backing_released_probe(&self) -> impl Fn() -> bool + use<> {
+        let backing = Arc::downgrade(&self.backing);
+        move || backing.strong_count() == 0
+    }
+
     /// Borrow the owned record for a synchronous foreign call; retain this owner throughout it.
     pub fn as_abi(&self) -> &AccountConfig {
         &self.backing.config

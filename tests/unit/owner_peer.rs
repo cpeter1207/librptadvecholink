@@ -32,8 +32,26 @@ impl DirectPeer {
         Self::open_with_timing(proxy, None)
     }
     fn open_with_timing(proxy: bool, timing: Option<ffi::JitterTimingMs>) -> Self {
+        let mut result = Self::registered(proxy, timing, false);
+        assert_eq!(
+            unsafe { result.api.dial.unwrap()(result.account, 123456, &mut result.qso) },
+            Status::Ok
+        );
+        result
+    }
+    fn registered(proxy: bool, timing: Option<ffi::JitterTimingMs>, two_nodes: bool) -> Self {
+        Self::registered_with_callback(proxy, timing, two_nodes, None, ptr::null_mut())
+    }
+    fn registered_with_callback(
+        proxy: bool, timing: Option<ffi::JitterTimingMs>, two_nodes: bool,
+        callback: Option<ffi::EventFn>, opaque: *mut c_void,
+    ) -> Self {
         let api = unsafe { &*crate::rptadv_echolink_descriptor_v1() };
-        let context = context::resource_context(api);
+        let context = if callback.is_some() {
+            context::resource_context_with_threads(api, 2)
+        } else {
+            context::resource_context(api)
+        };
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(!proxy).unwrap();
         let proxy_port = listener.local_addr().unwrap().port();
@@ -50,9 +68,14 @@ impl DirectPeer {
                 proxy_login::end_directory(&mut socket, b"OK");
                 return;
             }
+            let stations = if two_nodes {
+                b"@@@\n2\nW1XYZ-R\nPeer\n123456\n127.0.0.2\nW2XYZ-R\nPeer two\n123457\n127.0.0.3\n+++\n".as_slice()
+            } else {
+                b"@@@\n1\nW1XYZ-R\nPeer\n123456\n127.0.0.2\n+++\n".as_slice()
+            };
             for (lines, response) in [
                 (4, b"OK".as_slice()),
-                (1, b"@@@\n1\nW1XYZ-R\nPeer\n123456\n127.0.0.2\n+++\n"),
+                (1, stations),
                 (3, b"OK"),
             ] {
                 let deadline = Instant::now() + Duration::from_secs(3);
@@ -105,7 +128,7 @@ impl DirectPeer {
             );
         }
         drop((audio, control));
-        let mut result = Self {
+        let result = Self {
             api,
             context,
             account,
@@ -114,7 +137,7 @@ impl DirectPeer {
             directory: Some(directory),
         };
         assert_eq!(
-            unsafe { api.account_activate.unwrap()(account, None, ptr::null_mut()) },
+            unsafe { api.account_activate.unwrap()(account, callback, opaque) },
             Status::Ok
         );
         let mut observation = ffi::AccountObservation {
@@ -126,10 +149,6 @@ impl DirectPeer {
             (unsafe { api.account_observe.unwrap()(account, &mut observation) }) == Status::Ok
                 && observation.fresh != 0
         }));
-        assert_eq!(
-            unsafe { api.dial.unwrap()(account, 123456, &mut result.qso) },
-            Status::Ok
-        );
         result
     }
 }
@@ -1504,3 +1523,6 @@ fn managed_refusal_uncertainty_and_terminal_drain_keep_the_original_pair() {
         unsafe { api.account_destroy.unwrap()(candidate) };
     }
 }
+
+#[path = "timing_review74.rs"]
+mod timing_review74;
