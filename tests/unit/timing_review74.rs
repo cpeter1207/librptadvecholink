@@ -465,3 +465,82 @@ fn terminal_owner_refuses_closed_network_coedit_before_bridge_delivery() {
 fn terminal_owner_prevents_settlement_after_pending_before_bridge_delivery() {
     terminal_observation_case(true, false);
 }
+
+#[test]
+fn fresh_begin_refuses_busy_terminal_writer_without_reserving_id() {
+    use crate::account::network::test_support;
+    use std::sync::{TryLockError, mpsc};
+
+    let f = DirectPeer::registered(false, Some(tuple(40)), false);
+    let owner = target(&f);
+    let binding = owner.binding().unwrap();
+    let c = candidate(&f, 80, 240_000, "", "");
+    let fresh = candidate(&f, 60, 240_000, "", "");
+    let candidate_owner = unsafe { &*c.cast::<Account>() };
+    let (entered, held) = mpsc::channel();
+    let (release, gate) = mpsc::channel();
+    let writer = test_support::hold_terminal_writer(&binding.control, entered, gate);
+    held.recv_timeout(Duration::from_secs(2)).unwrap();
+
+    let begin = f.api.account_exchange_prepared.unwrap();
+    // The fixture retains both ABI handles until the scoped caller has joined.
+    let target_addr = f.account.expose_provenance();
+    let candidate_addr = c.expose_provenance();
+    let (early, returned, busy, untouched) = std::thread::scope(|scope| {
+        let (started, ready) = mpsc::channel();
+        let (sent, received) = mpsc::channel();
+        let caller = scope.spawn(move || {
+            let mut receipt = ffi::ExchangeReceipt::default();
+            started.send(()).unwrap();
+            let status = unsafe {
+                begin(
+                    ptr::with_exposed_provenance_mut(target_addr),
+                    ptr::with_exposed_provenance_mut(candidate_addr),
+                    19,
+                    &mut receipt,
+                )
+            };
+            let result = (status, receipt.attempt, receipt.account_generation, receipt.outcome);
+            sent.send(result).unwrap();
+            result
+        });
+        ready.recv_timeout(Duration::from_secs(2)).unwrap();
+        let early = match received.recv_timeout(Duration::from_millis(350)) {
+            Ok(result) => Some(result),
+            Err(mpsc::RecvTimeoutError::Timeout) => None,
+            Err(error) => panic!("begin caller disconnected: {error}"),
+        };
+        // After the response window, establish that a delayed caller actually
+        // reached all three locks immediately preceding the contested fence.
+        let busy = early.is_none()
+            && matches!(owner.state.try_lock(), Err(TryLockError::WouldBlock))
+            && matches!(candidate_owner.state.try_lock(), Err(TryLockError::WouldBlock))
+            && matches!(binding.drivers.try_lock(), Err(TryLockError::WouldBlock));
+        let untouched = early.is_some()
+            && owner.state.try_lock().is_ok_and(|s| s.high_water == 0 && s.lease.is_none())
+            && candidate_owner.state.try_lock().is_ok_and(|s| s.lease.is_none())
+            && binding.epoch.load().is_none();
+
+        release.send(()).unwrap();
+        owner.runtime.block_on(writer).unwrap().unwrap();
+        (early, caller.join().unwrap(), busy, untouched)
+    });
+
+    expect_receipt(&f, c, 19, Status::Ok, 2);
+    let retry = poll(&f, c, 19);
+    finalize(&f, c);
+    test_support::observe_direct_terminal(&binding.control);
+    assert!(proxy_login::wait(|| test_support::owner_commands_closed(&binding.control)));
+    let terminal = poll(&f, fresh, 20);
+    finalize(&f, fresh);
+    finish(f);
+    assert_eq!(retry, (Status::Ok, 19, binding.generation, 2));
+    assert_eq!(terminal, (Status::Closed, 0, 0, 0));
+    assert!(early.is_some() || busy, "no evidence the caller reached the contended fence");
+    println!("FENCE_BUSY_CLOSED early={early:?} returned={returned:?} busy={busy} untouched={untouched} retry={retry:?} terminal={terminal:?}");
+    let full = (Status::Full, 0, 0, 0);
+    assert_eq!(
+        (early, returned, untouched), (Some(full), full, true),
+        "fresh begin must return empty Full before the terminal writer is released"
+    );
+}

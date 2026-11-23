@@ -175,6 +175,12 @@ struct PendingDial {
 enum Command {
     #[cfg(test)]
     DirectTerminalObservation,
+    #[cfg(test)]
+    HoldTerminalWriter(
+        std::sync::mpsc::Sender<()>,
+        std::sync::mpsc::Receiver<()>,
+        oneshot::Sender<Result<(), NetworkError>>,
+    ),
     Dial(u32, DialReply),
     Accept(u64, DialReply),
     Remove(u32, u64),
@@ -862,6 +868,19 @@ impl Owner {
         let (connection, reply) = match command {
             #[cfg(test)]
             Command::DirectTerminalObservation => unreachable!("handled on connected direct owner"),
+            #[cfg(test)]
+            Command::HoldTerminalWriter(entered, release, done) => {
+                let mut released = false;
+                tokio::task::block_in_place(|| {
+                    self.lifetime.0.send_if_modified(|_| {
+                        released = entered.send(()).is_ok()
+                            && release.recv_timeout(Duration::from_secs(2)).is_ok();
+                        false // Hold the actual writer without publishing loss.
+                    });
+                });
+                let _ = done.send(if released { Ok(()) } else { Err(NetworkError::Stopped) });
+                return;
+            }
             Command::Dial(node, reply) => {
                 let now = Instant::now();
                 let result = if self.pending_dials.contains_key(&node) {
@@ -1064,6 +1083,14 @@ fn directory_policy(settings: &PreparedSettings) -> DirectoryPolicy {
 
 #[cfg(test)]
 pub(crate) mod test_support {
+    pub(crate) fn hold_terminal_writer(
+        control: &super::NetworkControl,
+        entered: std::sync::mpsc::Sender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+    ) -> super::oneshot::Receiver<Result<(), super::NetworkError>> {
+        control.dispatch(|done| super::Command::HoldTerminalWriter(entered, release, done)).unwrap()
+    }
+
     /// Supply a synthetic terminal observation on the isolated test owner's command channel.
     pub(crate) fn observe_direct_terminal(control: &super::NetworkControl) {
         assert!(control.commands.try_send(super::Command::DirectTerminalObservation).is_ok());
