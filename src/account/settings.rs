@@ -8,6 +8,7 @@ use std::{
     ptr, slice, str,
     sync::Arc,
 };
+use zeroize::Zeroizing;
 
 const MAX_OWNED_BYTES: usize = 1024 * 1024;
 const _: () = assert!(!needs_drop::<AccountConfig>() && !needs_drop::<AccountSecrets>());
@@ -26,11 +27,12 @@ struct AccountBacking {
     config: AccountConfig,
     secrets: AccountSecrets,
     buffers: Vec<Box<[u8]>>,
+    secret_buffers: Vec<Zeroizing<Vec<u8>>>,
     lists: Vec<Box<[ByteSpan]>>,
     remaining: usize,
 }
 
-// Every exposed pointer is replaced with immutable, uniquely retained boxed storage
+// Every exposed pointer is replaced with immutable, uniquely retained storage
 // before publication. No method mutates those buffers after preparation.
 unsafe impl Send for AccountBacking {}
 unsafe impl Sync for AccountBacking {}
@@ -59,6 +61,7 @@ impl PreparedSettings {
             config: unsafe { ptr::read(config) },
             secrets: unsafe { ptr::read(secrets) },
             buffers: Vec::new(),
+            secret_buffers: Vec::new(),
             lists: Vec::new(),
             remaining: MAX_OWNED_BYTES,
         };
@@ -80,9 +83,8 @@ impl PreparedSettings {
             unsafe { owned.list(config.transport.directory_servers, 253)? };
         owned.config.policy.allow = unsafe { owned.list(config.policy.allow, 64)? };
         owned.config.policy.deny = unsafe { owned.list(config.policy.deny, 64)? };
-        owned.secrets.directory_password =
-            unsafe { owned.bytes(secrets.directory_password, 4096)? };
-        owned.secrets.proxy_password = unsafe { owned.bytes(secrets.proxy_password, 4096)? };
+        owned.secrets.directory_password = unsafe { owned.secret(secrets.directory_password)? };
+        owned.secrets.proxy_password = unsafe { owned.secret(secrets.proxy_password)? };
         let owned = Self {
             timing: None,
             backing: Arc::new(owned),
@@ -142,6 +144,26 @@ impl AccountBacking {
     }
 
     unsafe fn bytes(&mut self, field: ByteSpan, maximum: usize) -> Result<ByteSpan, Status> {
+        let copy = unsafe { self.copy_bytes(field, maximum)? }.into_boxed_slice();
+        let span = ByteSpan {
+            data: copy.as_ptr(),
+            length: copy.len(),
+        };
+        self.buffers.push(copy);
+        Ok(span)
+    }
+
+    unsafe fn secret(&mut self, field: ByteSpan) -> Result<ByteSpan, Status> {
+        let copy = Zeroizing::new(unsafe { self.copy_bytes(field, 4096)? });
+        let span = ByteSpan {
+            data: copy.as_ptr(),
+            length: copy.len(),
+        };
+        self.secret_buffers.push(copy);
+        Ok(span)
+    }
+
+    unsafe fn copy_bytes(&mut self, field: ByteSpan, maximum: usize) -> Result<Vec<u8>, Status> {
         if field.length > maximum || (field.data.is_null() && field.length != 0) {
             return Err(Status::Invalid);
         }
@@ -159,15 +181,10 @@ impl AccountBacking {
         {
             return Err(Status::Invalid);
         }
-        let copy = bytes.to_vec().into_boxed_slice();
+        let copy = bytes.to_vec();
         #[cfg(test)]
         crate::credential_owner::mark(bytes, &copy, 0, true);
-        let field = ByteSpan {
-            data: copy.as_ptr(),
-            length: copy.len(),
-        };
-        self.buffers.push(copy);
-        Ok(field)
+        Ok(copy)
     }
 
     unsafe fn list(&mut self, field: StringList, maximum: usize) -> Result<StringList, Status> {

@@ -1044,9 +1044,11 @@ impl Owner {
         };
         Box::pin(async move {
             let result = tokio::time::timeout(job.timeout, async {
-                let request = settings
-                    .directory_login()
-                    .request(&job.operation, hour, day)?;
+                let request = zeroize::Zeroizing::new(
+                    settings
+                        .directory_login()
+                        .request(&job.operation, hour, day)?,
+                );
                 // Resolve the protocol's IPv4 endpoint once; the selected
                 // transport cannot subsequently receive an IPv6 candidate.
                 let address = match job.server.parse::<SocketAddr>() {

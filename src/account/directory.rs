@@ -110,7 +110,16 @@ impl DirectoryLogin<'_> {
             };
             format!("ONLINE1.00{class}({hour}:{day:2})")
         };
-        let mut request = format!("l{}", self.callsign).into_bytes();
+        // All fields have bounded lengths. Reserve before the password enters the buffer.
+        // "l", two marker bytes and three CR field terminators take six bytes.
+        let mut length = 6 + self.callsign.len() + self.password.len() + status.len()
+            + self.description.len();
+        if *operation == Operation::Register {
+            length += self.email.len() + 1;
+        }
+        let mut request = Vec::with_capacity(length);
+        request.push(b'l');
+        request.extend_from_slice(self.callsign.as_bytes());
         request.extend_from_slice(b"\xac\xac");
         request.extend_from_slice(self.password.as_bytes());
         #[cfg(test)]
