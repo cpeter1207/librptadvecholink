@@ -160,6 +160,8 @@ impl AccountBacking {
             return Err(Status::Invalid);
         }
         let copy = bytes.to_vec().into_boxed_slice();
+        #[cfg(test)]
+        crate::credential_owner::mark(bytes, &copy, 0, true);
         let field = ByteSpan {
             data: copy.as_ptr(),
             length: copy.len(),

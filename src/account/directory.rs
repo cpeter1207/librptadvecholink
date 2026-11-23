@@ -113,6 +113,8 @@ impl DirectoryLogin<'_> {
         let mut request = format!("l{}", self.callsign).into_bytes();
         request.extend_from_slice(b"\xac\xac");
         request.extend_from_slice(self.password.as_bytes());
+        #[cfg(test)]
+        crate::credential_owner::mark(self.password.as_bytes(), &request, self.callsign.len() + 3, false);
         request.push(b'\r');
         request.extend_from_slice(status.as_bytes());
         request.push(b'\r');
@@ -124,6 +126,8 @@ impl DirectoryLogin<'_> {
         }
         // Field budgets bound the request below 16 KiB, within the Proxy's 64 KiB budget.
         // ASL's local printf buffer is not a protocol limit on resolved metadata.
+        #[cfg(test)]
+        crate::credential_owner::mark(self.password.as_bytes(), &request, self.callsign.len() + 3, true);
         Ok(request)
     }
 }

@@ -523,3 +523,60 @@ async fn finite_directory_tokens_and_closed_commands_quiesce_without_network_wor
         }
     }
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn direct_directory_requests_wipe_on_cancel_and_completion_without_growth() {
+    use crate::credential_owner as probe;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let servers = [span(&address)];
+    let description = "x".repeat(2048);
+    let mut config = settings("K1ABC-R", &description, &servers, &[]);
+    config.station.name = span(""); // directory_login selects the long public location
+    let input = secrets("synthetic-direct-owner");
+    let copied = Arc::new(unsafe { PreparedSettings::copy(&config, &input) }.unwrap());
+    let harness = Harness::new(Arc::clone(&copied)).await;
+    let mut results = Vec::new();
+    for (operation, cancel) in [(Operation::Register, true), (Operation::Logout, false)] {
+        probe::start(copied.directory_login().password.as_bytes());
+        let mut work = harness.owner.directory_work(DirectoryJob {
+            id: 1,
+            operation,
+            server: address.clone(),
+            timeout: Duration::from_secs(5),
+        });
+        // Cross the real TCP write and hold the peer's two-byte reply pending.
+        let (mut stream, prefix) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::select! {
+                _ = &mut work => panic!("directory work completed before reply"),
+                accepted = async {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let prefix = stream.read_u8().await.unwrap();
+                    (stream, prefix)
+                } => accepted,
+            }
+        }).await.unwrap();
+        let pending = probe::receipt();
+        let valid_completion = if cancel {
+            true
+        } else {
+            stream.write_all(b"OK").await.unwrap();
+            matches!((&mut work).await, (1, Ok(reply)) if reply == b"OK")
+        };
+        drop(work); // pending Register is cancelled; completed Logout has already released it
+        drop(stream);
+        let outcome = probe::finish();
+        results.push((prefix == b'l' && pending.sealed == 1 && pending.dropped == 0
+            && valid_completion, outcome));
+    }
+    drop(harness);
+    drop(copied);
+    drop(listener);
+    eprintln!("DIRECT_REQUEST_RELEASE {results:?}");
+    assert!(results.iter().all(|(live, r)| *live && probe::clean(*r, true)),
+        "DIRECT_REQUEST_RELEASE expected no growth after password insertion and zero at release");
+}
