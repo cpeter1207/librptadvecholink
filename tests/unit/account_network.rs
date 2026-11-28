@@ -588,3 +588,58 @@ async fn direct_directory_requests_wipe_on_cancel_and_completion_without_growth(
         "DIRECT_REQUEST_RELEASE expected no growth after password insertion and zero at release"
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn rebase_refuses_network_edits_and_adopts_equivalent_media_settings() {
+    use crate::ffi::StringList;
+    let servers = [span("127.0.0.1:1")];
+    let other_servers = [span("127.0.0.1:2")];
+    let patterns = [span("K*")];
+    let list = |items: &[crate::ffi::ByteSpan]| StringList {
+        items: items.as_ptr(),
+        count: items.len(),
+    };
+    let base = settings("K1ABC-R", "Loopback", &servers, &[]);
+    let keys = secrets("fixture-password");
+    let prepare = |record: &crate::ffi::AccountConfig| {
+        Arc::new(unsafe { PreparedSettings::copy(record, &keys) }.unwrap())
+    };
+    let original = prepare(&base);
+    let mut harness = Harness::new(original.clone()).await;
+    for field in [
+        "identity",
+        "capacity",
+        "location",
+        "description",
+        "email",
+        "APRS",
+        "directory",
+        "allow",
+        "deny",
+    ] {
+        let mut update = settings("K1ABC-R", "Loopback", &servers, &[]);
+        match field {
+            "identity" => update.local_node = span("524951"),
+            "capacity" => update.policy.max_stations += 1,
+            "location" => update.station.latitude = 46.0,
+            "description" => update.station.name = span("Other local site"),
+            "email" => update.station.email = span("new@example.invalid"),
+            "APRS" => update.aprs_server = span("127.0.0.1:5199"),
+            "directory" => update.transport.directory_servers = list(&other_servers),
+            "allow" => update.policy.allow = list(&patterns),
+            "deny" => update.policy.deny = list(&patterns),
+            _ => unreachable!(),
+        }
+        let reply = harness.control.begin_rebase(prepare(&update)).unwrap();
+        harness.service().await;
+        assert_eq!(reply.await.unwrap(), Err(NetworkError::Invalid), "{field}");
+        assert!(Arc::ptr_eq(&original, &harness.owner.settings));
+    }
+    let mut update = settings("K1ABC-R", "Loopback", &servers, &[]);
+    update.policy.receive_gain_db = -6.0;
+    let media_only = prepare(&update);
+    let reply = harness.control.begin_rebase(media_only.clone()).unwrap();
+    harness.service().await;
+    assert_eq!(reply.await.unwrap(), Ok(()));
+    assert!(Arc::ptr_eq(&media_only, &harness.owner.settings));
+}
