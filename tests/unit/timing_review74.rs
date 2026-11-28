@@ -86,7 +86,8 @@ fn finish(f: DirectPeer) {
 struct Step {
     api: &'static ffi::Descriptor,
     qso: *mut ffi::Qso,
-    hold: AtomicBool,
+    hold: std::sync::Mutex<bool>,
+    resume: std::sync::Condvar,
     parked: AtomicBool,
     failed: AtomicBool,
     delay: AtomicU32,
@@ -105,12 +106,11 @@ unsafe extern "C" fn sample(context: *mut c_void) -> i32 {
     }
     step.delay
         .store(out.jitter.delay_samples, Ordering::Release);
-    if step.hold.load(Ordering::Acquire) {
+    let held = step.hold.lock().unwrap();
+    if *held {
         step.parked.store(true, Ordering::Release);
-        if !proxy_login::wait(|| !step.hold.load(Ordering::Acquire)) {
-            step.failed.store(true, Ordering::Release);
-            return -1;
-        }
+        // A deliberately held callback remains a live owner until its test releases it.
+        drop(step.resume.wait_while(held, |hold| *hold).unwrap());
         step.parked.store(false, Ordering::Release);
     }
     0
@@ -132,7 +132,8 @@ impl Station {
             step: Some(Box::new(Step {
                 api: f.api,
                 qso,
-                hold: AtomicBool::new(hold),
+                hold: std::sync::Mutex::new(hold),
+                resume: Default::default(),
                 parked: Default::default(),
                 failed: Default::default(),
                 delay: AtomicU32::new(u32::MAX),
@@ -164,11 +165,12 @@ impl Station {
     }
 
     fn release(&self) {
-        self.step().hold.store(false, Ordering::Release);
+        *self.step().hold.lock().unwrap() = false;
+        self.step().resume.notify_one();
     }
 
     fn park(&self) {
-        self.step().hold.store(true, Ordering::Release);
+        *self.step().hold.lock().unwrap() = true;
         unsafe { self.step().api.peer_wake.unwrap()(self.reg) };
         assert!(proxy_login::wait(|| self
             .step()
@@ -358,8 +360,11 @@ fn compensation_waits_for_both_divergent_serial_owners() {
     assert_eq!(held.peer().witness.observed_for_test(&forward), None);
     // A controlled negative witness requests compensation. The first peer has
     // actually applied 80 ms and both restore acknowledgements must be fresh.
+    let gated = binding.timing_gate.write().unwrap();
     held.peer().witness.record(&forward, false);
     binding.changed.notify_one();
+    // Keep the forward refusal stable without holding both serial callbacks during compensation.
+    held.release();
     let mut restore: Option<Arc<Epoch>> = None;
     assert!(proxy_login::wait(|| {
         restore = binding
@@ -369,7 +374,8 @@ fn compensation_waits_for_both_divergent_serial_owners() {
         restore.is_some()
     }));
     let restore = restore.unwrap();
-    held.release();
+    drop(gated);
+    unsafe { f.api.peer_wake.unwrap()(held.reg) };
     assert!(proxy_login::wait(|| held
         .peer()
         .witness
