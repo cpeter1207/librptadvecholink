@@ -623,6 +623,8 @@ impl Owner {
             .into_iter()
             .flatten()
             .min();
+            // Socket and command reads cooperate with the executor. An explicit yield after
+            // publishing an event can leave this owner waiting on the blocked callback thread.
             tokio::select! {
                 _ = self.stop.changed() => break,
                 _ = self.retired.notified() => self.reap_retired(),
@@ -689,8 +691,6 @@ impl Owner {
                     None => std::future::pending().await,
                 }} => self.retry_dials(Instant::now()),
             }
-            // A permanently ready socket/command queue cannot monopolize the executor.
-            tokio::task::yield_now().await;
         }
         // Linearize direct termination before returning the diagnostic event. The
         // bridge can be blocked indefinitely in an unrelated synchronous callback.
