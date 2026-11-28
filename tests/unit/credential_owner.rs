@@ -192,21 +192,32 @@ fn rejected_settings_wipe_each_already_owned_secret() {
     };
     let servers = [span("127.0.0.1:1")];
     // First rejection occurs before a proxy copy; late rejection follows both copies.
-    let results =
-        [(true, DIRECTORY), (false, DIRECTORY), (false, PROXY)].map(|(partial, watched)| {
-            let mut config = settings("K1ABC-R", "Site", &servers, &[]);
-            let mut input = secrets(DIRECTORY);
-            input.proxy_password = span(if partial { "synthetic\ninvalid" } else { PROXY });
-            if !partial {
-                config.local_node = span("nondigit");
-            }
-            start(watched.as_bytes());
-            let rejected = matches!(
-                unsafe { crate::prepare_settings(&config, &input, true) },
-                Err(Status::Invalid)
-            );
-            (rejected, finish())
+    // The allocator witness matches borrowed addresses. Share one allocation per fixture secret.
+    let directory = DIRECTORY.to_owned();
+    let proxy = PROXY.to_owned();
+    let results = [
+        (true, directory.as_str()),
+        (false, directory.as_str()),
+        (false, proxy.as_str()),
+    ]
+    .map(|(partial, watched)| {
+        let mut config = settings("K1ABC-R", "Site", &servers, &[]);
+        let mut input = secrets(&directory);
+        input.proxy_password = span(if partial {
+            "synthetic\ninvalid"
+        } else {
+            &proxy
         });
+        if !partial {
+            config.local_node = span("nondigit");
+        }
+        start(watched.as_bytes());
+        let rejected = matches!(
+            unsafe { crate::prepare_settings(&config, &input, true) },
+            Err(Status::Invalid)
+        );
+        (rejected, finish())
+    });
     eprintln!("REJECTED_OWNER_RELEASE {results:?}");
     assert!(
         results

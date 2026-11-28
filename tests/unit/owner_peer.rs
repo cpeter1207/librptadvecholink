@@ -890,7 +890,7 @@ fn serial_direct_sends_preserve_readiness_credit_and_the_original_os_failure() {
     use crate::transport::direct::DirectSockets;
     struct Probe {
         qso: *mut ffi::Qso,
-        pending: bool,
+        idle: Option<tokio::runtime::Handle>,
         result: std::sync::mpsc::Sender<Result<(), String>>,
     }
     unsafe extern "C" fn step(opaque: *mut c_void) -> i32 {
@@ -898,13 +898,14 @@ fn serial_direct_sends_preserve_readiness_credit_and_the_original_os_failure() {
         let result = catch_unwind(AssertUnwindSafe(|| {
             let peer = unsafe { &*probe.qso.cast::<Peer>() };
             let serial = unsafe { (*peer.serial.get()).as_mut() }.unwrap();
-            if probe.pending {
+            if let Some(idle) = &probe.idle {
                 use std::{
                     future::Future,
                     task::{Context, Poll, Waker},
                 };
-                // No await/yield on this sole worker: these genuine new sockets
-                // have not received their first reactor readiness notification.
+                // The test owns this current-thread reactor and never drives it. Its real
+                // loopback sockets cannot receive readiness credit before this first send.
+                let _entered = idle.enter();
                 let mut bind = std::pin::pin!(DirectSockets::bind(
                     "127.0.0.1:0".parse().unwrap(),
                     "127.0.0.1:0".parse().unwrap()
@@ -978,6 +979,10 @@ fn serial_direct_sends_preserve_readiness_credit_and_the_original_os_failure() {
         let _ = probe.result.send(result);
         -1
     }
+    let idle = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .build()
+        .unwrap();
     for pending in [true, false] {
         let mut fixture = DirectPeer::open();
         if !pending {
@@ -1006,7 +1011,7 @@ fn serial_direct_sends_preserve_readiness_credit_and_the_original_os_failure() {
         let (result, observed) = std::sync::mpsc::channel();
         let probe = Probe {
             qso: fixture.qso,
-            pending,
+            idle: pending.then(|| idle.handle().clone()),
             result,
         };
         assert_eq!(
