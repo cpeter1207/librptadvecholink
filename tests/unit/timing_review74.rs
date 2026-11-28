@@ -292,7 +292,13 @@ fn membership_fence_preserves_unconsumed_attach_and_rejects_old_generation_ack()
     first.park();
     first.wait_delay(320);
     let c = candidate(&f, 80, 240_000, "", "");
+    let competing = candidate(&f, 60, 240_000, "", "");
     expect_receipt(&f, c, 1, Status::Pending, 1);
+    // The current pair can be polled repeatedly. A different pair cannot inherit
+    // its receipt, and a new ticket cannot start an inverse before settlement.
+    assert_eq!(poll(&f, competing, 1), (Status::Invalid, 0, 0, 0));
+    assert_eq!(poll(&f, competing, 2), (Status::Full, 0, 0, 0));
+    assert_eq!(poll(&f, c, 2), (Status::Full, 0, 0, 0));
     let old = binding.epoch.load_full().unwrap();
     let unconsumed = late.step().qso;
     assert_eq!(late.attach(&f), Status::Pending);
@@ -329,10 +335,15 @@ fn membership_fence_preserves_unconsumed_attach_and_rejects_old_generation_ack()
     expect_receipt(&f, c, 2, Status::Pending, 1);
     replacement.release();
     expect_receipt(&f, c, 2, Status::Ok, 2);
+    assert_eq!(poll(&f, c, 1), (Status::Invalid, 0, 0, 0));
+    assert_eq!(poll(&f, c, 3), (Status::Full, 0, 0, 0));
     replacement.wait_delay(320);
     late.close();
     replacement.close();
     finalize(&f, c);
+    assert_eq!(poll(&f, competing, 2), (Status::Invalid, 0, 0, 0));
+    expect_receipt(&f, competing, 3, Status::Ok, 2);
+    finalize(&f, competing);
     finish(f);
     println!("MEMBERSHIP_CLOSED retry_initial=640 stale_inverse_credit=false restored=320");
 }
@@ -671,4 +682,100 @@ fn fresh_begin_refuses_busy_terminal_writer_without_reserving_id() {
         (Some(full), full, true),
         "fresh begin must return empty Full before the terminal writer is released"
     );
+}
+
+#[test]
+fn live_exchange_rejects_unprepared_and_handoff_candidates_without_spending_the_ticket() {
+    let f = DirectPeer::registered(false, Some(tuple(40)), false);
+    let binding = target(&f).binding().unwrap();
+    let original = binding.current.load_full();
+    let stage = f.api.account_set_prepared_jitter.unwrap();
+    let prepare = |config: &ffi::AccountConfig| {
+        let mut handle = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                f.api.account_prepare.unwrap()(
+                    f.context,
+                    config,
+                    &secrets("fixture-password"),
+                    &mut handle,
+                )
+            },
+            Status::Ok
+        );
+        handle
+    };
+    let invalid = (Status::Invalid, 0, 0, 0);
+    let id = 19;
+    let disabled = prepare(&ffi::AccountConfig::default());
+    assert_eq!(unsafe { stage(disabled, &tuple(40)) }, Status::Invalid);
+    assert_eq!(poll(&f, disabled, id), invalid);
+    finalize(&f, disabled);
+
+    let mut config = unsafe { ptr::read(original.as_abi()) };
+    config.transport.kind = 1;
+    let proxy = prepare(&config);
+    assert_eq!(unsafe { stage(proxy, &tuple(40)) }, Status::Invalid);
+    finalize(&f, proxy);
+
+    let mut config = unsafe { ptr::read(original.as_abi()) };
+    config.local_node = span("524951");
+    let handoff = prepare(&config);
+    assert_eq!(unsafe { stage(handoff, &tuple(60)) }, Status::Ok);
+    assert_eq!(poll(&f, handoff, id), invalid);
+    finalize(&f, handoff);
+
+    let dormant = prepare(original.as_abi());
+    assert_eq!(poll(&f, dormant, id), invalid);
+    assert_eq!(unsafe { stage(f.account, &tuple(60)) }, Status::Invalid);
+    assert_eq!(unsafe { stage(dormant, &tuple(120)) }, Status::Invalid);
+    assert_eq!(unsafe { stage(dormant, &tuple(60)) }, Status::Ok);
+    assert_eq!(unsafe { f.api.account_stop.unwrap()(dormant) }, Status::Ok);
+    assert_eq!(unsafe { stage(dormant, &tuple(80)) }, Status::Closed);
+    assert_eq!(poll(&f, dormant, id), (Status::Closed, 0, 0, 0));
+    finalize(&f, dormant);
+
+    assert!(Arc::ptr_eq(&original, &binding.current.load_full()));
+    let next = candidate(&f, 80, 240_000, "", "");
+    expect_receipt(&f, next, id, Status::Ok, 2);
+    finalize(&f, next);
+    finish(f);
+}
+
+#[test]
+fn busy_account_owners_can_retry_the_same_exchange_ticket() {
+    let f = DirectPeer::registered(false, Some(tuple(40)), false);
+    let next = candidate(&f, 60, 240_000, "", "");
+    let dormant = unsafe { &*next.cast::<Account>() };
+    let binding = target(&f).binding().unwrap();
+    let stage = f.api.account_set_prepared_jitter.unwrap();
+    let busy = (Status::Full, 0, 0, 0);
+    let id = 21;
+    {
+        let _held = target(&f).state.lock().unwrap();
+        assert_eq!(poll(&f, next, id), busy);
+    }
+    {
+        let _held = dormant.state.lock().unwrap();
+        assert_eq!(unsafe { stage(next, &tuple(80)) }, Status::Full);
+        assert_eq!(poll(&f, next, id), busy);
+    }
+    {
+        let _held = binding.drivers.lock().unwrap();
+        assert_eq!(poll(&f, next, id), busy);
+    }
+    {
+        let _active_operation = target(&f).legacy().unwrap();
+        assert_eq!(poll(&f, next, id), busy);
+    }
+    {
+        let _active_operation = dormant.legacy().unwrap();
+        assert_eq!(unsafe { stage(next, &tuple(80)) }, Status::Full);
+        assert_eq!(poll(&f, next, id), busy);
+    }
+    assert!(binding.epoch.load().is_none());
+    assert_eq!(unsafe { stage(next, &tuple(80)) }, Status::Ok);
+    expect_receipt(&f, next, id, Status::Ok, 2);
+    finalize(&f, next);
+    finish(f);
 }
