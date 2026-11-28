@@ -1047,27 +1047,31 @@ fn serial_direct_sends_preserve_readiness_credit_and_the_original_os_failure() {
 
 #[test]
 fn proxy_credit_keeps_the_exact_control_packet_until_the_writer_resumes() {
+    use crate::transport::proxy::{FlushOutcome, ProxyOutput, ProxyWriter};
     struct Probe {
+        output: ProxyOutput,
         qso: *mut ffi::Qso,
         phase: AtomicUsize,
         result: std::sync::mpsc::Sender<Result<(), String>>,
     }
     unsafe extern "C" fn step(opaque: *mut c_void) -> i32 {
         let probe = unsafe { &*opaque.cast::<Probe>() };
-        let phase = probe.phase.fetch_add(1, Ordering::AcqRel);
+        let phase = probe.phase.load(Ordering::Acquire);
+        if phase == 1 {
+            return 0;
+        }
         let result = catch_unwind(AssertUnwindSafe(|| {
             let peer = unsafe { &*probe.qso.cast::<Peer>() };
             let serial = unsafe { (*peer.serial.get()).as_mut() }.unwrap();
             if phase == 0 {
-                let PeerTransport::Proxy(output) = &serial.transport else {
-                    panic!("selected Proxy transport missing")
-                };
-                let output = output.clone();
+                assert!(matches!(serial.transport, PeerTransport::Proxy(_)));
+                // Only the test thread advances this real Proxy writer.
+                serial.transport = PeerTransport::Proxy(probe.output.clone());
                 serial.queue_control(peer, false);
                 let packet = serial.control.as_ref().unwrap().clone();
                 let mut queued = 0;
                 loop {
-                    match output.try_queue(
+                    match probe.output.try_queue(
                         ProxyRecord {
                             kind: ProxyKind::UdpControl,
                             address: peer.identity.address,
@@ -1094,6 +1098,7 @@ fn proxy_credit_keeps_the_exact_control_packet_until_the_writer_resumes() {
                     serial.writable,
                     Some(crate::transport::driver::PeerWritable::Proxy { .. })
                 ));
+                probe.phase.store(1, Ordering::Release);
             } else {
                 assert!(
                     serial.control.is_none(),
@@ -1110,8 +1115,10 @@ fn proxy_credit_keeps_the_exact_control_packet_until_the_writer_resumes() {
         }
     }
     let mut fixture = DirectPeer::with_proxy(true);
+    let mut writer = ProxyWriter::new(tokio::io::sink());
     let (result, observed) = std::sync::mpsc::channel();
     let probe = Probe {
+        output: writer.output(),
         qso: fixture.qso,
         phase: AtomicUsize::new(0),
         result,
@@ -1128,11 +1135,20 @@ fn proxy_credit_keeps_the_exact_control_packet_until_the_writer_resumes() {
         },
         Status::Ok
     );
+    let full = proxy_login::wait(|| probe.phase.load(Ordering::Acquire) == 1);
+    let queued = probe.output.observe().admitted;
+    let runtime = unsafe { &*fixture.context.cast::<crate::Context>() };
+    let sent = runtime.runtime.block_on(writer.flush_one(Instant::now()));
+    let admitted = full && proxy_login::wait(|| probe.output.observe().admitted == queued + 1);
+    // Verify the empty control slot only after the owner independently retried its send.
+    probe.phase.store(2, Ordering::Release);
+    unsafe { fixture.api.peer_wake.unwrap()(fixture.registration) };
     let result = observed.recv_timeout(Duration::from_secs(3));
     unsafe { fixture.api.peer_detach.unwrap()(fixture.registration) };
     fixture.registration = ptr::null_mut();
     result.unwrap().unwrap();
-    assert!(probe.phase.load(Ordering::Acquire) >= 2);
+    assert_eq!(sent, Ok(FlushOutcome::Sent));
+    assert!(admitted);
 }
 
 #[test]
