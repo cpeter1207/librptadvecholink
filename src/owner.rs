@@ -144,7 +144,8 @@ impl Callback {
             status,
             taken,
         };
-        unsafe { (self.function)(self.context, &event) };
+        // A synchronous host event may wait on this same runtime's network owner.
+        tokio::task::block_in_place(|| unsafe { (self.function)(self.context, &event) });
     }
 }
 

@@ -23,6 +23,7 @@ struct DirectPeer {
     qso: *mut ffi::Qso,
     registration: *mut ffi::Registration,
     directory: Option<std::thread::JoinHandle<()>>,
+    closing: std::sync::mpsc::Sender<()>,
 }
 impl DirectPeer {
     fn open() -> Self {
@@ -50,15 +51,13 @@ impl DirectPeer {
         opaque: *mut c_void,
     ) -> Self {
         let api = unsafe { &*crate::rptadv_echolink_descriptor_v1() };
-        let context = if callback.is_some() {
-            context::resource_context_with_threads(api, 2)
-        } else {
-            context::resource_context(api)
-        };
+        // A blocked host event must leave the single configured worker available to the network.
+        let context = context::resource_context(api);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(!proxy).unwrap();
         let proxy_port = listener.local_addr().unwrap().port();
         let address = listener.local_addr().unwrap().to_string();
+        let (closing, teardown) = std::sync::mpsc::channel();
         let directory = std::thread::spawn(move || {
             if proxy {
                 let mut socket = proxy_login::registered(&listener);
@@ -77,12 +76,21 @@ impl DirectPeer {
                 b"@@@\n1\nW1XYZ-R\nPeer\n123456\n127.0.0.2\n+++\n".as_slice()
             };
             for (lines, response) in [(4, b"OK".as_slice()), (1, stations), (3, b"OK")] {
-                let deadline = Instant::now() + Duration::from_secs(3);
+                // Login and directory requests start at activation. Logout is only due at teardown.
+                let mut deadline = (lines != 3).then(|| Instant::now() + Duration::from_secs(3));
                 let mut socket = loop {
                     match listener.accept() {
                         Ok((socket, _)) => break socket,
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                            assert!(Instant::now() < deadline);
+                            if deadline.is_none()
+                                && !matches!(
+                                    teardown.try_recv(),
+                                    Err(std::sync::mpsc::TryRecvError::Empty)
+                                )
+                            {
+                                deadline = Some(Instant::now() + Duration::from_secs(3));
+                            }
+                            assert!(deadline.is_none_or(|end| Instant::now() < end));
                             std::thread::sleep(Duration::from_millis(2));
                         }
                         Err(error) => panic!("directory accept: {error}"),
@@ -134,6 +142,7 @@ impl DirectPeer {
             qso: ptr::null_mut(),
             registration: ptr::null_mut(),
             directory: Some(directory),
+            closing,
         };
         assert_eq!(
             unsafe { api.account_activate.unwrap()(account, callback, opaque) },
@@ -153,6 +162,7 @@ impl DirectPeer {
 }
 impl Drop for DirectPeer {
     fn drop(&mut self) {
+        let _ = self.closing.send(());
         unsafe {
             if !self.registration.is_null() {
                 self.api.peer_detach.unwrap()(self.registration);
@@ -1454,14 +1464,19 @@ fn managed_refusal_uncertainty_and_terminal_drain_keep_the_original_pair() {
             // Compensation must then obtain a fresh acknowledgement from the actual QSO.
             let forward = binding.epoch.load_full().unwrap();
             let peer = unsafe { &*fixture.qso.cast::<Peer>() };
+            let gated = binding.timing_gate.write().unwrap();
             peer.witness.record(&forward, false);
             binding.changed.notify_one();
+            // The timing gate protects the refusal from a forward reapply while the serial
+            // callback returns. Only the newly published compensation epoch may receive credit.
+            drop(release);
             assert!(proxy_login::wait(|| binding
                 .epoch
                 .load()
                 .as_ref()
                 .is_some_and(|v| !Arc::ptr_eq(v, &forward))));
-            drop(release);
+            drop(gated);
+            unsafe { api.peer_wake.unwrap()(fixture.registration) };
             wait_for(3, &mut out);
             assert_eq!(
                 unsafe { exchange(fixture.account, candidate, 7, &mut out) },
