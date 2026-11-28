@@ -401,3 +401,34 @@ fn independent_upstream_speex_decoder_and_encoder_agree_on_four_frame_boundaries
     assert_eq!(decoder.decode(&reference.stdout, &mut pcm).unwrap(), 640);
     assert!(pcm.iter().all(|sample| sample.is_finite()));
 }
+
+#[test]
+fn nonfinite_samples_are_silent_without_discarding_the_rest_of_a_voice_packet() {
+    let catalog = catalog();
+    let mut actual_pcm = source(640);
+    let mut expected_pcm = actual_pcm.clone();
+    for (index, value) in [
+        (0, f32::NAN),
+        (171, f32::INFINITY),
+        (488, f32::NEG_INFINITY),
+        (639, f32::MAX),
+    ] {
+        actual_pcm[index] = value;
+        expected_pcm[index] = 0.0;
+    }
+    for codec in [Codec::GsmFr, Codec::Speex] {
+        // Positive gain also makes the last, initially finite sample overflow before encoding.
+        let mut actual = Packetizer::new(&catalog, codec, 6.0, 42, 7).unwrap();
+        let mut expected = Packetizer::new(&catalog, codec, 6.0, 42, 7).unwrap();
+        assert_eq!(actual.push(&actual_pcm[..320]).unwrap(), 320);
+        assert_eq!(actual.push(&actual_pcm[320..]).unwrap(), 320);
+        assert_eq!(expected.push(&expected_pcm).unwrap(), 640);
+        let packet = actual.packet().unwrap();
+        assert!(packet.source_frames > 0);
+        assert_eq!(
+            packet.source_frames,
+            expected.packet().unwrap().source_frames
+        );
+        assert_eq!(packet.bytes, expected.packet().unwrap().bytes);
+    }
+}
