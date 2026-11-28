@@ -238,6 +238,63 @@ fn transmit_gain_is_applied_once_before_codec_encoding() {
 }
 
 #[test]
+fn positive_transmit_gain_preserves_loud_peaks_in_real_codec_packets() {
+    let catalog = catalog();
+    let gain = 10.0_f64.powf(3.0 / 20.0) as f32;
+    // The first 60 ms fits. A peak arriving in the final 20 ms must protect
+    // the complete packet regardless of when the caller supplied each part.
+    let programme_peak = 10.0_f32.powf(-2.0 / 20.0);
+    let hot: Vec<_> = (0..640)
+        .map(|i| {
+            let amplitude = if i < 480 { 0.40 } else { programme_peak };
+            (i as f32 * std::f32::consts::TAU * 400.0 / 8000.0).sin() * amplitude
+        })
+        .collect();
+    let peak = hot.iter().map(|s| (s * gain).abs()).fold(0.0_f32, f32::max);
+    assert!(peak > 1.0);
+    let ceiling = 0.9 / peak;
+    let expected: Vec<_> = hot.iter().map(|s| (s * gain) * ceiling).collect();
+    for codec in [Codec::GsmFr, Codec::Speex] {
+        let mut actual = Packetizer::new(&catalog, codec, 3.0, 42, 7).unwrap();
+        let mut reference = Packetizer::new(&catalog, codec, 0.0, 42, 7).unwrap();
+        assert_eq!(actual.push(&hot[..480]).unwrap(), 480);
+        assert_eq!(actual.push(&hot[480..]).unwrap(), 160);
+        assert_eq!(reference.push(&expected).unwrap(), 640);
+        assert_eq!(
+            actual.packet().unwrap().source_frames,
+            reference.packet().unwrap().source_frames
+        );
+        assert_eq!(
+            actual.packet().unwrap().bytes,
+            reference.packet().unwrap().bytes
+        );
+        assert_eq!(actual.push(&hot).unwrap(), 0);
+        actual.retire().unwrap();
+        reference.retire().unwrap();
+
+        // A quiet successor releases the previous gain without a boundary step.
+        let quiet = source(640);
+        let mut guard = ceiling;
+        let expected: Vec<_> = quiet
+            .iter()
+            .map(|s| {
+                let out = (s * gain) * guard;
+                guard = (guard + 1.0 / 800.0).min(1.0);
+                out
+            })
+            .collect();
+        assert_eq!(actual.push(&quiet).unwrap(), 640);
+        assert_eq!(reference.push(&expected).unwrap(), 640);
+        assert_eq!(
+            actual.packet().unwrap().bytes,
+            reference.packet().unwrap().bytes
+        );
+        let next = voice(&actual.packet().unwrap().bytes);
+        assert_eq!((next.sequence, next.timestamp), (43, 640));
+    }
+}
+
+#[test]
 fn gain_reload_preserves_buffered_pcm_prepared_bytes_and_rtp_history() {
     let catalog = catalog();
     let mut changed = Packetizer::new(&catalog, Codec::GsmFr, 0.0, 7, 42).unwrap();
