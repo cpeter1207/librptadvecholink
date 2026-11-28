@@ -61,7 +61,10 @@ pub(crate) fn mark(source: &[u8], owner: &[u8], offset: usize, final_owner: bool
         if source.as_ptr().addr() != w.source || source.len() != w.length {
             return;
         }
-        let Some(range) = owner.get(offset..).and_then(|tail| tail.get(..source.len())) else {
+        let Some(range) = owner
+            .get(offset..)
+            .and_then(|tail| tail.get(..source.len()))
+        else {
             w.receipt.invalid = true;
             cell.set(Some(w));
             return;
@@ -159,38 +162,56 @@ fn dormant_settings_wipe_only_at_last_backing_drop() {
     let results = [DIRECTORY, PROXY].map(|watched| {
         start(watched.as_bytes());
         // Same enabled, resource-present copy path used by dormant account_prepare.
-        let mut first = unsafe { crate::prepare_settings(&config, &input, true) }.unwrap().unwrap();
+        let mut first = unsafe { crate::prepare_settings(&config, &input, true) }
+            .unwrap()
+            .unwrap();
         let retained = Arc::clone(&first);
         Arc::make_mut(&mut first).timing = None;
         drop(first);
         let interim = receipt();
-        let retained_ok = retained.directory_login().password == DIRECTORY
-            && retained.proxy_password() == PROXY;
+        let retained_ok =
+            retained.directory_login().password == DIRECTORY && retained.proxy_password() == PROXY;
         drop(retained);
-        (interim.dropped == 0 && interim.sealed == 1 && retained_ok, finish())
+        (
+            interim.dropped == 0 && interim.sealed == 1 && retained_ok,
+            finish(),
+        )
     });
     eprintln!("DORMANT_OWNER_RELEASE {results:?}");
-    assert!(results.iter().all(|(live, r)| *live && clean(*r, false)),
-        "DORMANT_OWNER_RELEASE expected zero on last backing release");
+    assert!(
+        results.iter().all(|(live, r)| *live && clean(*r, false)),
+        "DORMANT_OWNER_RELEASE expected zero on last backing release"
+    );
 }
 
 #[test]
 fn rejected_settings_wipe_each_already_owned_secret() {
-    use crate::{ffi::Status, settings_fixture::{secrets, settings, span}};
+    use crate::{
+        ffi::Status,
+        settings_fixture::{secrets, settings, span},
+    };
     let servers = [span("127.0.0.1:1")];
     // First rejection occurs before a proxy copy; late rejection follows both copies.
-    let results = [(true, DIRECTORY), (false, DIRECTORY), (false, PROXY)].map(|(partial, watched)| {
-        let mut config = settings("K1ABC-R", "Site", &servers, &[]);
-        let mut input = secrets(DIRECTORY);
-        input.proxy_password = span(if partial { "synthetic\ninvalid" } else { PROXY });
-        if !partial {
-            config.local_node = span("nondigit");
-        }
-        start(watched.as_bytes());
-        let rejected = matches!(unsafe { crate::prepare_settings(&config, &input, true) }, Err(Status::Invalid));
-        (rejected, finish())
-    });
+    let results =
+        [(true, DIRECTORY), (false, DIRECTORY), (false, PROXY)].map(|(partial, watched)| {
+            let mut config = settings("K1ABC-R", "Site", &servers, &[]);
+            let mut input = secrets(DIRECTORY);
+            input.proxy_password = span(if partial { "synthetic\ninvalid" } else { PROXY });
+            if !partial {
+                config.local_node = span("nondigit");
+            }
+            start(watched.as_bytes());
+            let rejected = matches!(
+                unsafe { crate::prepare_settings(&config, &input, true) },
+                Err(Status::Invalid)
+            );
+            (rejected, finish())
+        });
     eprintln!("REJECTED_OWNER_RELEASE {results:?}");
-    assert!(results.iter().all(|(invalid, r)| *invalid && clean(*r, false)),
-        "REJECTED_OWNER_RELEASE expected zero before each failed prepare unwinds");
+    assert!(
+        results
+            .iter()
+            .all(|(invalid, r)| *invalid && clean(*r, false)),
+        "REJECTED_OWNER_RELEASE expected zero before each failed prepare unwinds"
+    );
 }

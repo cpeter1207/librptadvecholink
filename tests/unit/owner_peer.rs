@@ -43,8 +43,11 @@ impl DirectPeer {
         Self::registered_with_callback(proxy, timing, two_nodes, None, ptr::null_mut())
     }
     fn registered_with_callback(
-        proxy: bool, timing: Option<ffi::JitterTimingMs>, two_nodes: bool,
-        callback: Option<ffi::EventFn>, opaque: *mut c_void,
+        proxy: bool,
+        timing: Option<ffi::JitterTimingMs>,
+        two_nodes: bool,
+        callback: Option<ffi::EventFn>,
+        opaque: *mut c_void,
     ) -> Self {
         let api = unsafe { &*crate::rptadv_echolink_descriptor_v1() };
         let context = if callback.is_some() {
@@ -73,11 +76,7 @@ impl DirectPeer {
             } else {
                 b"@@@\n1\nW1XYZ-R\nPeer\n123456\n127.0.0.2\n+++\n".as_slice()
             };
-            for (lines, response) in [
-                (4, b"OK".as_slice()),
-                (1, stations),
-                (3, b"OK"),
-            ] {
+            for (lines, response) in [(4, b"OK".as_slice()), (1, stations), (3, b"OK")] {
                 let deadline = Instant::now() + Duration::from_secs(3);
                 let mut socket = loop {
                     match listener.accept() {

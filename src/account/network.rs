@@ -506,7 +506,11 @@ struct NetworkLifetime(Arc<TerminalFence>);
 
 impl NetworkLifetime {
     fn end(&self) {
-        *self.0.ended.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        *self
+            .0
+            .ended
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
         // A stored permit covers loss before the accepted worker starts waiting.
         self.0.changed.notify_one();
     }
@@ -888,7 +892,11 @@ impl Owner {
                     let _writer = self.lifetime.0.ended.lock().unwrap();
                     entered.send(()).is_ok() && release.recv_timeout(Duration::from_secs(2)).is_ok()
                 });
-                let _ = done.send(if released { Ok(()) } else { Err(NetworkError::Stopped) });
+                let _ = done.send(if released {
+                    Ok(())
+                } else {
+                    Err(NetworkError::Stopped)
+                });
                 return;
             }
             Command::Dial(node, reply) => {
@@ -1044,11 +1052,11 @@ impl Owner {
         };
         Box::pin(async move {
             let result = tokio::time::timeout(job.timeout, async {
-                let request = zeroize::Zeroizing::new(
-                    settings
-                        .directory_login()
-                        .request(&job.operation, hour, day)?,
-                );
+                let request = zeroize::Zeroizing::new(settings.directory_login().request(
+                    &job.operation,
+                    hour,
+                    day,
+                )?);
                 // Resolve the protocol's IPv4 endpoint once; the selected
                 // transport cannot subsequently receive an IPv6 candidate.
                 let address = match job.server.parse::<SocketAddr>() {
@@ -1100,12 +1108,19 @@ pub(crate) mod test_support {
         entered: std::sync::mpsc::Sender<()>,
         release: std::sync::mpsc::Receiver<()>,
     ) -> super::oneshot::Receiver<Result<(), super::NetworkError>> {
-        control.dispatch(|done| super::Command::HoldTerminalWriter(entered, release, done)).unwrap()
+        control
+            .dispatch(|done| super::Command::HoldTerminalWriter(entered, release, done))
+            .unwrap()
     }
 
     /// Supply a synthetic terminal observation on the isolated test owner's command channel.
     pub(crate) fn observe_direct_terminal(control: &super::NetworkControl) {
-        assert!(control.commands.try_send(super::Command::DirectTerminalObservation).is_ok());
+        assert!(
+            control
+                .commands
+                .try_send(super::Command::DirectTerminalObservation)
+                .is_ok()
+        );
     }
 
     pub(crate) fn owner_commands_closed(control: &super::NetworkControl) -> bool {

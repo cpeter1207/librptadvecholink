@@ -23,7 +23,7 @@ enum rptadv_echolink_result {
     RPTADV_ECHOLINK_UNSUPPORTED = 3, /**< Capability unavailable. */
     RPTADV_ECHOLINK_INVALID = 4, /**< Invalid argument or sized record. */
     RPTADV_ECHOLINK_CLOSED = 5, /**< Session is closed. */
-    RPTADV_ECHOLINK_FAILED = 6 /**< Unrecoverable owner/setup failure. */
+    RPTADV_ECHOLINK_FAILED = 6 /**< Operation failed. For a timing exchange, inspect its receipt. */
 };
 /** Opaque provider runtime owner. */
 struct rptadv_echolink_context;
@@ -300,7 +300,7 @@ struct rptadv_echolink_exchange_receipt {
     uint32_t abi_version; /**< One. */
     uint64_t attempt; /**< Accepted ticket, zero on pre-admission refusal. */
     uint64_t account_generation; /**< Original target binding. */
-    uint32_t outcome; /**< Empty=0, pending=1, exchanged=2, restored=3, uncertain=4, drained=5. */
+    uint32_t outcome; /**< See the status/outcome pairs at account_exchange_prepared. */
     uint32_t reserved; /**< Zero. */
 };
 /** Complete descriptor with optional trailing operations. */
@@ -405,9 +405,18 @@ struct rptadv_echolink_descriptor_v1 {
     /** Validate and stage the tuple on an unreserved dormant direct account. */
     rptadv_echolink_status (*account_set_prepared_jitter)(struct rptadv_echolink_account *,
         const struct rptadv_echolink_jitter_timing_ms *);
-    /** Begin or poll a ticket on this exact pair. Keep both handles through settlement.
-     * A higher ticket may reverse a confirmed exchange using its displaced snapshot.
-     * Stop the dormant side to finalize. Only target stop can drain unsettled work. */
+    /** Begin or poll a direct timing exchange. Check descriptor ABI version 1, the
+     * RPTADV_ECHOLINK_DESCRIPTOR_TIMING_MIN_SIZE extent and both timing pointers first.
+     * Supply a writable receipt with struct_size >= 32 and abi_version = 1.
+     * Forward tickets range from 1 through UINT64_MAX-1 and must exceed the target's
+     * accepted high-water mark. A higher ticket on the same pair may invert Ok/2.
+     * Outcome 0 denotes an empty refusal on a valid receipt. Pending/1 keeps both
+     * handles reserved. Ok/2 confirms that direction's exchange. Failed/3 confirms
+     * the settings serving immediately before this ticket; for a failed inverse,
+     * those are the forward settings. Exact polls of 2 or 3 remain historical.
+     * Stop the dormant side to finalize a settled pair. Failed/4 retains both
+     * handles and the original ticket. Stop the target to drain unsettled work.
+     * Closed/5 permits disposal only after that drain and grants no restoration credit. */
     rptadv_echolink_status (*account_exchange_prepared)(struct rptadv_echolink_account *,
         struct rptadv_echolink_account *, uint64_t, struct rptadv_echolink_exchange_receipt *);
 };

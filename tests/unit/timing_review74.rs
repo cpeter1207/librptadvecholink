@@ -4,7 +4,11 @@ use crate::owner::{Account, exchange::Epoch};
 use std::sync::atomic::{AtomicBool, AtomicU32};
 
 fn tuple(initial_ms: u32) -> ffi::JitterTimingMs {
-    ffi::JitterTimingMs { minimum_ms: 20, initial_ms, maximum_ms: 100 }
+    ffi::JitterTimingMs {
+        minimum_ms: 20,
+        initial_ms,
+        maximum_ms: 100,
+    }
 }
 
 fn target(f: &DirectPeer) -> &Account {
@@ -31,22 +35,34 @@ fn candidate(
     let mut secret = secrets("fixture-password");
     secret.proxy_password = span(inactive_proxy);
     let mut result = ptr::null_mut();
-    assert_eq!(unsafe {
-        f.api.account_prepare.unwrap()(f.context, &config, &secret, &mut result)
-    }, Status::Ok);
-    assert_eq!(unsafe { f.api.account_set_prepared_jitter.unwrap()(result, &tuple(initial)) }, Status::Ok);
+    assert_eq!(
+        unsafe { f.api.account_prepare.unwrap()(f.context, &config, &secret, &mut result) },
+        Status::Ok
+    );
+    assert_eq!(
+        unsafe { f.api.account_set_prepared_jitter.unwrap()(result, &tuple(initial)) },
+        Status::Ok
+    );
     result
 }
 
 fn poll(f: &DirectPeer, other: *mut ffi::Account, id: u64) -> (Status, u64, u64, u32) {
     let mut receipt = ffi::ExchangeReceipt::default();
-    let status = unsafe { f.api.account_exchange_prepared.unwrap()(f.account, other, id, &mut receipt) };
-    (status, receipt.attempt, receipt.account_generation, receipt.outcome)
+    let status =
+        unsafe { f.api.account_exchange_prepared.unwrap()(f.account, other, id, &mut receipt) };
+    (
+        status,
+        receipt.attempt,
+        receipt.account_generation,
+        receipt.outcome,
+    )
 }
 
 fn expect_receipt(f: &DirectPeer, other: *mut ffi::Account, id: u64, status: Status, outcome: u32) {
     let generation = target(f).state.lock().unwrap().generation;
-    assert!(proxy_login::wait(|| poll(f, other, id) == (status, id, generation, outcome)));
+    assert!(proxy_login::wait(
+        || poll(f, other, id) == (status, id, generation, outcome)
+    ));
 }
 
 fn finalize(f: &DirectPeer, other: *mut ffi::Account) {
@@ -59,7 +75,10 @@ fn finalize(f: &DirectPeer, other: *mut ffi::Account) {
 
 fn finish(f: DirectPeer) {
     let released = Arc::downgrade(&target(&f).state);
-    assert_eq!(unsafe { f.api.account_stop.unwrap()(f.account) }, Status::Ok);
+    assert_eq!(
+        unsafe { f.api.account_stop.unwrap()(f.account) },
+        Status::Ok
+    );
     drop(f); // Joins the directory fixture after the acknowledged logout and account stop.
     assert_eq!(released.strong_count(), 0);
 }
@@ -84,7 +103,8 @@ unsafe extern "C" fn sample(context: *mut c_void) -> i32 {
         step.failed.store(true, Ordering::Release);
         return -1;
     }
-    step.delay.store(out.jitter.delay_samples, Ordering::Release);
+    step.delay
+        .store(out.jitter.delay_samples, Ordering::Release);
     if step.hold.load(Ordering::Acquire) {
         step.parked.store(true, Ordering::Release);
         if !proxy_login::wait(|| !step.hold.load(Ordering::Acquire)) {
@@ -104,38 +124,64 @@ struct Station {
 impl Station {
     fn dial(f: &DirectPeer, node: u32, hold: bool) -> Self {
         let mut qso = ptr::null_mut();
-        assert_eq!(unsafe { f.api.dial.unwrap()(f.account, node, &mut qso) }, Status::Ok);
+        assert_eq!(
+            unsafe { f.api.dial.unwrap()(f.account, node, &mut qso) },
+            Status::Ok
+        );
         Self {
             step: Some(Box::new(Step {
-                api: f.api, qso, hold: AtomicBool::new(hold), parked: Default::default(),
-                failed: Default::default(), delay: AtomicU32::new(u32::MAX),
+                api: f.api,
+                qso,
+                hold: AtomicBool::new(hold),
+                parked: Default::default(),
+                failed: Default::default(),
+                delay: AtomicU32::new(u32::MAX),
             })),
             reg: ptr::null_mut(),
         }
     }
 
-    fn step(&self) -> &Step { self.step.as_deref().unwrap() }
+    fn step(&self) -> &Step {
+        self.step.as_deref().unwrap()
+    }
 
     fn attach(&mut self, f: &DirectPeer) -> Status {
         assert!(self.reg.is_null());
         let opaque = ptr::from_ref(self.step()).cast_mut().cast();
-        unsafe { f.api.peer_attach.unwrap()(f.context, self.step().qso, Some(sample), opaque, &mut self.reg) }
+        unsafe {
+            f.api.peer_attach.unwrap()(
+                f.context,
+                self.step().qso,
+                Some(sample),
+                opaque,
+                &mut self.reg,
+            )
+        }
     }
 
     fn peer(&self) -> &Peer {
         unsafe { &*self.step().qso.cast::<Peer>() }
     }
 
-    fn release(&self) { self.step().hold.store(false, Ordering::Release); }
+    fn release(&self) {
+        self.step().hold.store(false, Ordering::Release);
+    }
 
     fn park(&self) {
         self.step().hold.store(true, Ordering::Release);
         unsafe { self.step().api.peer_wake.unwrap()(self.reg) };
-        assert!(proxy_login::wait(|| self.step().parked.load(Ordering::Acquire)));
+        assert!(proxy_login::wait(|| self
+            .step()
+            .parked
+            .load(Ordering::Acquire)));
     }
 
     fn wait_delay(&self, delay: u32) {
-        assert!(proxy_login::wait(|| self.step().delay.load(Ordering::Acquire) == delay));
+        assert!(proxy_login::wait(|| self
+            .step()
+            .delay
+            .load(Ordering::Acquire)
+            == delay));
     }
 
     fn teardown(&mut self) -> bool {
@@ -192,7 +238,10 @@ fn cleaned_peer_releases_displaced_backing_after_inverse() {
     let expired_while_live = released();
     finish(f);
     println!("CLEANED_BACKING_CLOSED expired_while_live={expired_while_live}");
-    assert!(expired_while_live, "cleaned QSO retained displaced backing after finalization");
+    assert!(
+        expired_while_live,
+        "cleaned QSO retained displaced backing after finalization"
+    );
 }
 
 #[test]
@@ -207,7 +256,10 @@ fn equivalent_network_inputs_release_noninitial_backing_without_restart() {
     finalize(&f, b);
     let before = observe(&f);
     assert!(before.fresh && before.directory.registered && before.aprs_due.is_some());
-    assert_eq!((before.admitted, before.pending, before.route_policy_updates), (0, 0, 1));
+    assert_eq!(
+        (before.admitted, before.pending, before.route_policy_updates),
+        (0, 0, 1)
+    );
     let c = candidate(&f, 80, 241_000, &endpoint, "");
     expect_receipt(&f, c, 2, Status::Ok, 2);
     finalize(&f, c);
@@ -221,7 +273,10 @@ fn equivalent_network_inputs_release_noninitial_backing_without_restart() {
     let expired_while_live = released();
     finish(f);
     println!("NETWORK_BACKING_CLOSED expired_while_live={expired_while_live}");
-    assert!(expired_while_live, "equivalent edit retained superseded noninitial network backing");
+    assert!(
+        expired_while_live,
+        "equivalent edit retained superseded noninitial network backing"
+    );
 }
 
 #[test]
@@ -296,7 +351,10 @@ fn compensation_waits_for_both_divergent_serial_owners() {
     let forward = binding.epoch.load_full().unwrap();
     applied.wait_delay(640);
     applied.park();
-    assert_eq!(applied.peer().witness.observed_for_test(&forward), Some(true));
+    assert_eq!(
+        applied.peer().witness.observed_for_test(&forward),
+        Some(true)
+    );
     assert_eq!(held.peer().witness.observed_for_test(&forward), None);
     // A controlled negative witness requests compensation. The first peer has
     // actually applied 80 ms and both restore acknowledgements must be fresh.
@@ -304,19 +362,29 @@ fn compensation_waits_for_both_divergent_serial_owners() {
     binding.changed.notify_one();
     let mut restore: Option<Arc<Epoch>> = None;
     assert!(proxy_login::wait(|| {
-        restore = binding.epoch.load_full().filter(|e| !Arc::ptr_eq(e, &forward));
+        restore = binding
+            .epoch
+            .load_full()
+            .filter(|e| !Arc::ptr_eq(e, &forward));
         restore.is_some()
     }));
     let restore = restore.unwrap();
     held.release();
-    assert!(proxy_login::wait(|| held.peer().witness.observed_for_test(&restore) == Some(true)));
+    assert!(proxy_login::wait(|| held
+        .peer()
+        .witness
+        .observed_for_test(&restore)
+        == Some(true)));
     assert_eq!(applied.peer().witness.observed_for_test(&restore), None);
     expect_receipt(&f, c, 1, Status::Pending, 1);
     applied.release();
     expect_receipt(&f, c, 1, Status::Failed, 3);
     applied.wait_delay(320);
     held.wait_delay(320);
-    assert_eq!(applied.peer().witness.observed_for_test(&restore), Some(true));
+    assert_eq!(
+        applied.peer().witness.observed_for_test(&restore),
+        Some(true)
+    );
     held.close();
     applied.close();
     finalize(&f, c);
@@ -335,7 +403,9 @@ struct Bridge {
 unsafe extern "C" fn event(context: *mut c_void, event: *const ffi::Event) {
     let bridge = unsafe { &*context.cast::<Bridge>() };
     let event = unsafe { &*event };
-    if event.kind != 0 { return; }
+    if event.kind != 0 {
+        return;
+    }
     if event.status == Status::Failed {
         bridge.terminal_delivered.store(true, Ordering::Release);
     }
@@ -362,14 +432,20 @@ unsafe extern "C" fn event(context: *mut c_void, event: *const ffi::Event) {
 fn terminal_observation_case(after_begin: bool, network_edit: bool) {
     use crate::account::network::{NetworkError, test_support};
     let bridge = Arc::new(Bridge {
-        held: AtomicBool::new(true), entered: Default::default(),
+        held: AtomicBool::new(true),
+        entered: Default::default(),
         hold_terminal: AtomicBool::new(after_begin),
-        terminal_delivered: Default::default(), expired: Default::default(),
+        terminal_delivered: Default::default(),
+        expired: Default::default(),
     });
     // The host's raw callback lease survives an unconfirmed account teardown.
     let callback_owner = Arc::into_raw(Arc::clone(&bridge));
     let f = DirectPeer::registered_with_callback(
-        false, Some(tuple(40)), false, Some(event), callback_owner.cast_mut().cast(),
+        false,
+        Some(tuple(40)),
+        false,
+        Some(event),
+        callback_owner.cast_mut().cast(),
     );
     struct Release<'a>(&'a Bridge);
     impl Drop for Release<'_> {
@@ -394,14 +470,20 @@ fn terminal_observation_case(after_begin: bool, network_edit: bool) {
         None
     };
     test_support::observe_direct_terminal(&binding.control);
-    assert!(proxy_login::wait(|| test_support::owner_commands_closed(&binding.control)));
+    assert!(proxy_login::wait(|| test_support::owner_commands_closed(
+        &binding.control
+    )));
     assert!(matches!(
-        target(&f).runtime.block_on(binding.control.observe()), Err(NetworkError::Stopped)
+        target(&f).runtime.block_on(binding.control.observe()),
+        Err(NetworkError::Stopped)
     ));
     if network_edit {
         let peerless = unsafe { &*c.cast::<Account>() };
         let settings = peerless.state.lock().unwrap().settings.clone().unwrap();
-        assert!(matches!(binding.control.begin_reconfigure(settings), Err(NetworkError::Stopped)));
+        assert!(matches!(
+            binding.control.begin_reconfigure(settings),
+            Err(NetworkError::Stopped)
+        ));
     }
     if let Some(station) = station {
         station.close(); // Real detach, owner cleanup and driver join after the network closure.
@@ -418,36 +500,54 @@ fn terminal_observation_case(after_begin: bool, network_edit: bool) {
         assert_eq!(unsafe { f.api.account_stop.unwrap()(c) }, Status::Full);
     }
     bridge.held.store(false, Ordering::Release);
-    assert!(proxy_login::wait(|| bridge.terminal_delivered.load(Ordering::Acquire)));
+    assert!(proxy_login::wait(|| bridge
+        .terminal_delivered
+        .load(Ordering::Acquire)));
     if after_begin {
         let stop = f.api.account_stop.unwrap();
         let address = f.account.addr();
         std::thread::scope(|scope| {
             let stopped = scope.spawn(move || unsafe { stop(address as *mut ffi::Account) });
             let release_on_exit = Release(&bridge);
-            assert!(proxy_login::wait(|| target(&f).state.lock().unwrap().stopped));
+            assert!(proxy_login::wait(|| target(&f)
+                .state
+                .lock()
+                .unwrap()
+                .stopped));
             assert!(!stopped.is_finished() && !bridge.expired.load(Ordering::Acquire));
             assert!(proxy_login::wait(|| poll(&f, c, 17) == result));
             drop(release_on_exit);
             assert_eq!(stopped.join().unwrap(), Status::Ok);
         });
     } else {
-        assert_eq!(unsafe { f.api.account_stop.unwrap()(f.account) }, Status::Ok);
+        assert_eq!(
+            unsafe { f.api.account_stop.unwrap()(f.account) },
+            Status::Ok
+        );
     }
     drop(guard);
     let drained = poll(&f, c, 17);
     finalize(&f, c);
     finish(f);
     drop(unsafe { Arc::from_raw(callback_owner) });
-    println!("OWNER_TERMINAL_CLOSED after_begin={after_begin} network_edit={network_edit} before={result:?} after={drained:?}");
+    println!(
+        "OWNER_TERMINAL_CLOSED after_begin={after_begin} network_edit={network_edit} before={result:?} after={drained:?}"
+    );
     if after_begin {
         assert_eq!(
             (result, drained),
-            ((Status::Failed, 17, generation, 4), (Status::Closed, 17, generation, 5)),
+            (
+                (Status::Failed, 17, generation, 4),
+                (Status::Closed, 17, generation, 5)
+            ),
             "accepted receipt must remain unsettled until actual drain"
         );
     } else {
-        assert_eq!(result, (Status::Closed, 0, 0, 0), "terminal owner must refuse before reservation");
+        assert_eq!(
+            result,
+            (Status::Closed, 0, 0, 0),
+            "terminal owner must refuse before reservation"
+        );
     }
 }
 
@@ -500,7 +600,12 @@ fn fresh_begin_refuses_busy_terminal_writer_without_reserving_id() {
                     &mut receipt,
                 )
             };
-            let result = (status, receipt.attempt, receipt.account_generation, receipt.outcome);
+            let result = (
+                status,
+                receipt.attempt,
+                receipt.account_generation,
+                receipt.outcome,
+            );
             sent.send(result).unwrap();
             result
         });
@@ -514,11 +619,20 @@ fn fresh_begin_refuses_busy_terminal_writer_without_reserving_id() {
         // reached all three locks immediately preceding the contested fence.
         let busy = early.is_none()
             && matches!(owner.state.try_lock(), Err(TryLockError::WouldBlock))
-            && matches!(candidate_owner.state.try_lock(), Err(TryLockError::WouldBlock))
+            && matches!(
+                candidate_owner.state.try_lock(),
+                Err(TryLockError::WouldBlock)
+            )
             && matches!(binding.drivers.try_lock(), Err(TryLockError::WouldBlock));
         let untouched = early.is_some()
-            && owner.state.try_lock().is_ok_and(|s| s.high_water == 0 && s.lease.is_none())
-            && candidate_owner.state.try_lock().is_ok_and(|s| s.lease.is_none())
+            && owner
+                .state
+                .try_lock()
+                .is_ok_and(|s| s.high_water == 0 && s.lease.is_none())
+            && candidate_owner
+                .state
+                .try_lock()
+                .is_ok_and(|s| s.lease.is_none())
             && binding.epoch.load().is_none();
 
         release.send(()).unwrap();
@@ -530,17 +644,25 @@ fn fresh_begin_refuses_busy_terminal_writer_without_reserving_id() {
     let retry = poll(&f, c, 19);
     finalize(&f, c);
     test_support::observe_direct_terminal(&binding.control);
-    assert!(proxy_login::wait(|| test_support::owner_commands_closed(&binding.control)));
+    assert!(proxy_login::wait(|| test_support::owner_commands_closed(
+        &binding.control
+    )));
     let terminal = poll(&f, fresh, 20);
     finalize(&f, fresh);
     finish(f);
     assert_eq!(retry, (Status::Ok, 19, binding.generation, 2));
     assert_eq!(terminal, (Status::Closed, 0, 0, 0));
-    assert!(early.is_some() || busy, "no evidence the caller reached the contended fence");
-    println!("FENCE_BUSY_CLOSED early={early:?} returned={returned:?} busy={busy} untouched={untouched} retry={retry:?} terminal={terminal:?}");
+    assert!(
+        early.is_some() || busy,
+        "no evidence the caller reached the contended fence"
+    );
+    println!(
+        "FENCE_BUSY_CLOSED early={early:?} returned={returned:?} busy={busy} untouched={untouched} retry={retry:?} terminal={terminal:?}"
+    );
     let full = (Status::Full, 0, 0, 0);
     assert_eq!(
-        (early, returned, untouched), (Some(full), full, true),
+        (early, returned, untouched),
+        (Some(full), full, true),
         "fresh begin must return empty Full before the terminal writer is released"
     );
 }

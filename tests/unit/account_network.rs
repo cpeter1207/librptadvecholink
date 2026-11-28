@@ -559,7 +559,9 @@ async fn direct_directory_requests_wipe_on_cancel_and_completion_without_growth(
                     (stream, prefix)
                 } => accepted,
             }
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         let pending = probe::receipt();
         let valid_completion = if cancel {
             true
@@ -570,13 +572,19 @@ async fn direct_directory_requests_wipe_on_cancel_and_completion_without_growth(
         drop(work); // pending Register is cancelled; completed Logout has already released it
         drop(stream);
         let outcome = probe::finish();
-        results.push((prefix == b'l' && pending.sealed == 1 && pending.dropped == 0
-            && valid_completion, outcome));
+        results.push((
+            prefix == b'l' && pending.sealed == 1 && pending.dropped == 0 && valid_completion,
+            outcome,
+        ));
     }
     drop(harness);
     drop(copied);
     drop(listener);
     eprintln!("DIRECT_REQUEST_RELEASE {results:?}");
-    assert!(results.iter().all(|(live, r)| *live && probe::clean(*r, true)),
-        "DIRECT_REQUEST_RELEASE expected no growth after password insertion and zero at release");
+    assert!(
+        results
+            .iter()
+            .all(|(live, r)| *live && probe::clean(*r, true)),
+        "DIRECT_REQUEST_RELEASE expected no growth after password insertion and zero at release"
+    );
 }
