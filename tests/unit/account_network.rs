@@ -184,14 +184,15 @@ impl Harness {
     }
 
     /// Consume an admitted command without returning a network receipt.
-    pub(crate) async fn lose_reply(&mut self) {
-        drop(
-            self.owner
-                .commands
-                .recv()
-                .await
-                .expect("an admitted command"),
-        );
+    pub(crate) async fn lose_reply(&mut self, before_drop: impl FnOnce()) {
+        let command = self
+            .owner
+            .commands
+            .recv()
+            .await
+            .expect("an admitted command");
+        before_drop();
+        drop(command);
     }
 
     /// Generate a genuine pending token by parsing and routing its SDES.

@@ -943,7 +943,7 @@ fn network_policy_disagreement_cannot_commit_new_timing() {
 fn network_backpressure_and_lost_replies_do_not_commit_new_timing() {
     use crate::account::network::{NetworkError, tests::Harness};
 
-    for drop_reply in [false, true] {
+    for (drop_reply, block_restore) in [(false, false), (true, false), (true, true)] {
         let f = DirectPeer::registered(false, Some(tuple(40)), false);
         let next = candidate(&f, 60, 240_000, "", "");
         let owner = target(&f);
@@ -953,35 +953,101 @@ fn network_backpressure_and_lost_replies_do_not_commit_new_timing() {
         let replacement =
             binding_for_test(&original, harness.control.clone(), Arc::clone(&settings));
         owner.state.lock().unwrap().active.as_mut().unwrap().binding = Arc::clone(&replacement);
+        let control = harness.control.clone();
+        let fill = || loop {
+            match control.begin_rebase(Arc::clone(&settings)) {
+                Ok(_) => (),
+                Err(NetworkError::Full) => break,
+                Err(error) => panic!("reserve test network command credit: {error:?}"),
+            }
+        };
 
         let id = 29;
         if drop_reply {
             assert_eq!(poll(&f, next, id).0, Status::Pending);
             owner.runtime.block_on(async {
                 tokio::time::timeout(Duration::from_secs(3), async {
-                    harness.lose_reply().await;
-                    harness.service().await;
+                    harness
+                        .lose_reply(|| {
+                            if block_restore {
+                                fill();
+                            }
+                        })
+                        .await;
+                    if !block_restore {
+                        harness.service().await;
+                    }
                 })
                 .await
                 .expect("restore only after accounting for the lost forward reply");
             });
-            expect_receipt(&f, next, id, Status::Failed, 3);
         } else {
-            let mut queued = Vec::new();
-            loop {
-                match harness.control.begin_rebase(Arc::clone(&settings)) {
-                    Ok(reply) => queued.push(reply),
-                    Err(NetworkError::Full) => break,
-                    Err(error) => panic!("reserve test network command credit: {error:?}"),
-                }
-            }
-            expect_receipt(&f, next, id, Status::Failed, 3);
-            assert!(!queued.is_empty());
+            fill();
         }
+        expect_receipt(
+            &f,
+            next,
+            id,
+            Status::Failed,
+            if block_restore { 4 } else { 3 },
+        );
         assert!(Arc::ptr_eq(&replacement.current.load_full(), &settings));
-        assert!(replacement.epoch.load().is_none());
+        if block_restore {
+            assert_eq!(unsafe { f.api.account_stop.unwrap()(next) }, Status::Full);
+            assert_eq!(
+                unsafe { f.api.account_stop.unwrap()(f.account) },
+                Status::Ok
+            );
+            expect_receipt(&f, next, id, Status::Closed, 5);
+            finalize(&f, next);
+        } else {
+            assert!(replacement.epoch.load().is_none());
+            finalize(&f, next);
+            owner.state.lock().unwrap().active.as_mut().unwrap().binding = original;
+        }
+        finish(f);
+    }
+}
+
+#[test]
+fn exchange_worker_refuses_terminal_owner_before_first_dispatch() {
+    for poison in [false, true] {
+        let f = DirectPeer::registered(false, Some(tuple(40)), false);
+        let next = candidate(&f, 60, 240_000, "", "");
+        let owner = target(&f);
+        let binding = owner.binding().unwrap();
+        let (ready, entered) = std::sync::mpsc::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        // The fixture has one executor worker. Hold it across lease publication so the
+        // terminal state is visible as soon as the exchange task first runs.
+        let worker = owner.runtime.spawn(async move {
+            ready.send(()).unwrap();
+            let _ = blocked.recv_timeout(Duration::from_secs(3));
+        });
+        entered.recv_timeout(Duration::from_secs(3)).unwrap();
+        let id = 30;
+        assert_eq!(poll(&f, next, id).0, Status::Pending);
+        if poison {
+            assert!(
+                catch_unwind(AssertUnwindSafe(|| {
+                    let _writer = binding.control.terminal.ended.lock().unwrap();
+                    panic!("fixture terminal writer failed");
+                }))
+                .is_err()
+            );
+        } else {
+            *binding.control.terminal.ended.lock().unwrap() = true;
+        }
+        release.send(()).unwrap();
+        owner.runtime.block_on(worker).unwrap();
+        expect_receipt(&f, next, id, Status::Failed, 4);
+        assert_eq!(binding.current.load().timing.unwrap().initial_ms, 40);
+        assert_eq!(
+            unsafe { f.api.account_stop.unwrap()(f.account) },
+            Status::Ok
+        );
+        expect_receipt(&f, next, id, Status::Closed, 5);
         finalize(&f, next);
-        owner.state.lock().unwrap().active.as_mut().unwrap().binding = original;
         finish(f);
     }
 }
