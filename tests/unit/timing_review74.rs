@@ -857,6 +857,41 @@ fn failed_target_drain_retains_a_settled_exchange() {
 }
 
 #[test]
+fn network_policy_disagreement_cannot_commit_new_timing() {
+    let f = DirectPeer::registered(false, Some(tuple(40)), false);
+    let next = candidate(&f, 60, 240_000, "", "");
+    let different = candidate(&f, 40, 120_000, "", "");
+    let owner = target(&f);
+    let binding = owner.binding().unwrap();
+    let original = binding.current.load_full();
+    // SAFETY: The other prepared owner stays allocated until its settings are copied.
+    let policy = unsafe { &*different.cast::<Account>() }
+        .state
+        .lock()
+        .unwrap()
+        .settings
+        .clone()
+        .unwrap();
+    owner
+        .runtime
+        .block_on(binding.control.reconfigure(policy))
+        .unwrap();
+    finalize(&f, different);
+
+    let id = 28;
+    expect_receipt(&f, next, id, Status::Failed, 4);
+    assert!(Arc::ptr_eq(&binding.current.load_full(), &original));
+    // SAFETY: The fixture owns the accounts through the ordered drain and finalization.
+    unsafe {
+        assert_eq!(f.api.account_stop.unwrap()(next), Status::Full);
+        assert_eq!(f.api.account_stop.unwrap()(f.account), Status::Ok);
+    }
+    expect_receipt(&f, next, id, Status::Closed, 5);
+    finalize(&f, next);
+    finish(f);
+}
+
+#[test]
 fn busy_account_owners_can_retry_the_same_exchange_ticket() {
     let f = DirectPeer::registered(false, Some(tuple(40)), false);
     let next = candidate(&f, 60, 240_000, "", "");

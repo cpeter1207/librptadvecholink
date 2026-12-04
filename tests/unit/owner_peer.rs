@@ -1424,7 +1424,7 @@ fn managed_refusal_uncertainty_and_terminal_drain_keep_the_original_pair() {
             self.0.held.store(false, Ordering::Release);
         }
     }
-    for mode in 0..4 {
+    for mode in 0..5 {
         let gate = Gate {
             held: AtomicBool::new(true),
             entered: AtomicBool::new(false),
@@ -1493,7 +1493,7 @@ fn managed_refusal_uncertainty_and_terminal_drain_keep_the_original_pair() {
             }));
             assert_eq!((out.attempt, out.account_generation), (7, generation));
         };
-        if mode == 0 {
+        if matches!(mode, 0 | 4) {
             // Inject one negative acknowledgement at the existing owner-receipt boundary.
             // Compensation must then obtain a fresh acknowledgement from the actual QSO.
             let forward = binding.epoch.load_full().unwrap();
@@ -1509,6 +1509,16 @@ fn managed_refusal_uncertainty_and_terminal_drain_keep_the_original_pair() {
                 .load()
                 .as_ref()
                 .is_some_and(|v| !Arc::ptr_eq(v, &forward))));
+            if mode == 4 {
+                let restore = binding.epoch.load_full().unwrap();
+                peer.witness.record(&restore, false);
+                binding.changed.notify_one();
+                wait_for(4, &mut out);
+                assert_eq!(
+                    unsafe { api.account_stop.unwrap()(candidate) },
+                    Status::Full
+                );
+            }
             drop(gated);
             unsafe { api.peer_wake.unwrap()(fixture.registration) };
             wait_for(3, &mut out);
