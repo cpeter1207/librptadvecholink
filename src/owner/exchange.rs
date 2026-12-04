@@ -66,6 +66,13 @@ pub(super) struct Exchange {
     worker_joined: AtomicBool,
 }
 impl Exchange {
+    #[cfg(test)]
+    pub(super) fn replace_fixture_worker(&self, runtime: &Runtime, worker: JoinHandle<()>) {
+        if let Some(previous) = self.task.lock().unwrap().replace(worker) {
+            runtime.block_on(previous).unwrap();
+        }
+    }
+
     fn join(&self, runtime: &Runtime) -> bool {
         let mut task = self.task.lock().unwrap();
         if let Some(task) = task.take() {

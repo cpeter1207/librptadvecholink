@@ -1053,6 +1053,47 @@ fn exchange_worker_refuses_terminal_owner_before_first_dispatch() {
 }
 
 #[test]
+fn a_cancelled_exchange_join_cannot_release_or_reverse_retained_owners() {
+    for inverse in [false, true] {
+        let f = DirectPeer::registered(false, Some(tuple(40)), false);
+        let next = candidate(&f, 60, 240_000, "", "");
+        let owner = target(&f);
+        let binding = owner.binding().unwrap();
+        let id = 31;
+        expect_receipt(&f, next, id, Status::Ok, 2);
+        let settled = binding.current.load_full();
+        let exchange = owner.state.lock().unwrap().lease.clone().unwrap();
+        let worker = owner.runtime.spawn(std::future::pending::<()>());
+        worker.abort();
+        exchange.replace_fixture_worker(&owner.runtime, worker);
+
+        if inverse {
+            expect_receipt(&f, next, id + 1, Status::Failed, 4);
+            assert_eq!(unsafe { f.api.account_stop.unwrap()(next) }, Status::Full);
+            assert_eq!(
+                unsafe { f.api.account_stop.unwrap()(f.account) },
+                Status::Ok
+            );
+            expect_receipt(&f, next, id + 1, Status::Closed, 5);
+        } else {
+            assert_eq!(unsafe { f.api.account_stop.unwrap()(next) }, Status::Failed);
+            let candidate = unsafe { &*next.cast::<Account>() };
+            {
+                let mut state = candidate.state.lock().unwrap();
+                assert!(state.lease.is_some());
+                assert_eq!(state.drain.take(), Some(Status::Failed));
+            }
+            assert!(owner.state.lock().unwrap().lease.is_some());
+            // The real worker was joined before the fixture injected the cancelled handle.
+            exchange.replace_fixture_worker(&owner.runtime, owner.runtime.spawn(async {}));
+        }
+        assert!(Arc::ptr_eq(&binding.current.load_full(), &settled));
+        finalize(&f, next);
+        finish(f);
+    }
+}
+
+#[test]
 fn busy_account_owners_can_retry_the_same_exchange_ticket() {
     let f = DirectPeer::registered(false, Some(tuple(40)), false);
     let next = candidate(&f, 60, 240_000, "", "");
