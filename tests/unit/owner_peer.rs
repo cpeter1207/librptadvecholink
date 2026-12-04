@@ -1561,3 +1561,246 @@ fn managed_refusal_uncertainty_and_terminal_drain_keep_the_original_pair() {
 
 #[path = "timing_review74.rs"]
 mod timing_review74;
+
+#[test]
+fn legacy_retirement_retains_unconfirmed_driver_owners() {
+    for panics in [false, true] {
+        let fixture = DirectPeer::registered(false, None, false);
+        // SAFETY: the fixture owns the active account until its destructor.
+        let account = unsafe { &*fixture.account.cast::<crate::owner::Account>() };
+        let binding = account.binding().unwrap();
+        let (_producer, consumer) = crate::transport::mailbox::channel(binding.generation).unwrap();
+        let (entered, observed) = std::sync::mpsc::channel();
+        let driver = Arc::new(PeerDriver::attach(
+            Arc::clone(&binding.runtime),
+            Arc::new(crate::transport::driver::Control::default()),
+            consumer,
+            move |_| {
+                entered.send(()).unwrap();
+                assert!(!panics, "fixture driver failed to join successfully");
+                None
+            },
+        ));
+        observed.recv_timeout(Duration::from_secs(2)).unwrap();
+        binding
+            .drivers
+            .lock()
+            .unwrap()
+            .push(super::super::exchange::Member {
+                driver: Arc::clone(&driver),
+                witness: Default::default(),
+            });
+
+        // SAFETY: retirement owns the active account and closes its child tasks.
+        assert_eq!(
+            unsafe { fixture.api.account_stop.unwrap()(fixture.account) },
+            Status::Failed
+        );
+        let mut state = account.state.lock().unwrap();
+        let (retained, drivers) = state
+            .undrained
+            .take()
+            .expect("unconfirmed owner must be retained");
+        assert!(Arc::ptr_eq(&retained, &binding));
+        assert_eq!(drivers.len(), 1);
+        assert!(Arc::ptr_eq(&drivers[0].driver, &driver));
+        assert_eq!(driver.joined(), !panics);
+        assert!(!drivers[0].witness.cleaned.load(Ordering::Acquire));
+        // This test-created driver has neither native contexts nor a host callback.
+        // Its Tokio task has exited. Release the retained fixture before teardown.
+        state.drain = Some(Status::Ok);
+    }
+}
+
+#[test]
+fn destroy_keeps_the_account_when_its_first_stop_fails() {
+    let fixture = DirectPeer::registered(false, None, false);
+    // SAFETY: the fixture owns this account and its runtime.
+    let account = unsafe { &*fixture.account.cast::<crate::owner::Account>() };
+    let retained = Arc::downgrade(&account.state);
+    {
+        let state = account.state.lock().unwrap();
+        assert!(state.drain.is_none() && state.undrained.is_none() && state.lease.is_none());
+        state.active.as_ref().unwrap().bridge.abort();
+    }
+    // SAFETY: destroy must retain the live handle if the first stop fails.
+    unsafe { fixture.api.account_destroy.unwrap()(fixture.account) };
+    assert_eq!(retained.strong_count(), 1);
+    let mut state = account.state.lock().unwrap();
+    let (_, drivers) = state
+        .undrained
+        .take()
+        .expect("failed bridge must retain its owner");
+    assert!(drivers.is_empty());
+    assert_eq!(state.drain, Some(Status::Failed));
+    // The aborted fixture bridge was already joined and owned no peers.
+    state.drain = Some(Status::Ok);
+}
+
+#[test]
+fn a_poisoned_account_snapshot_cannot_commit_prepared_settings() {
+    let runtime = Arc::new(
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap(),
+    );
+    let left = Box::new(crate::owner::Account::new(Arc::clone(&runtime), None, None));
+    let right = Box::new(crate::owner::Account::new(runtime, None, None));
+    let mut owners = [left.as_ref(), right.as_ref()];
+    owners.sort_by_key(|account| ptr::from_ref(*account).addr());
+    let [first, second] = owners;
+    for first_is_prepared in [false, true] {
+        let ordered = [first, second].map(|account| ptr::from_ref(account).addr());
+        let [target, prepared] = if first_is_prepared {
+            [ordered[1], ordered[0]]
+        } else {
+            ordered
+        };
+        std::thread::scope(|scope| {
+            let held = second.operation.lock().unwrap();
+            let worker = scope.spawn(move || {
+                // SAFETY: both fixture accounts remain live through this thread's join.
+                unsafe {
+                    crate::owner::account_apply_prepared(
+                        target as *mut ffi::Account,
+                        prepared as *mut ffi::Account,
+                    )
+                }
+            });
+            assert!(proxy_login::wait(|| first
+                .state
+                .lock()
+                .unwrap()
+                .legacy_busy));
+            assert!(
+                catch_unwind(AssertUnwindSafe(|| {
+                    let _state = first.state.lock().unwrap();
+                    panic!("fixture snapshot owner panicked");
+                }))
+                .is_err()
+            );
+            drop(held);
+            assert_eq!(worker.join().unwrap(), Status::Failed);
+        });
+        assert!(first.state.is_poisoned());
+        first.state.clear_poison();
+        assert!(!first.state.lock().unwrap().legacy_busy);
+        assert!(!second.state.lock().unwrap().legacy_busy);
+    }
+}
+
+#[test]
+fn peer_timing_does_not_acknowledge_stale_or_unconfirmed_work() {
+    use super::super::exchange::Epoch;
+
+    struct Probe {
+        qso: *mut ffi::Qso,
+        result: std::sync::mpsc::Sender<([Option<bool>; 6], bool)>,
+    }
+    unsafe extern "C" fn inspect(context: *mut c_void) -> i32 {
+        // SAFETY: the fixture retains this probe and QSO until its serial owner joins.
+        let probe = unsafe { &*context.cast::<Probe>() };
+        let peer = unsafe { &*probe.qso.cast::<Peer>() };
+        // SAFETY: serial_turn releases its borrow before this synchronous callback.
+        let serial = unsafe { (*peer.serial.get()).as_mut() }.unwrap();
+        let initial = serial.settings.timing.unwrap();
+        let epoch = |timing| {
+            let mut settings = (*serial.settings).clone();
+            settings.timing = Some(timing);
+            Arc::new(Epoch {
+                settings: Arc::new(settings),
+            })
+        };
+        let poisoned = epoch(initial);
+        let displaced = epoch(initial);
+        let stopped = epoch(initial);
+        // The timing client rejects this internally constructed out-of-order tuple.
+        let refused = epoch(ffi::JitterTimingMs {
+            initial_ms: initial.minimum_ms - 1,
+            ..initial
+        });
+        let same_after_failure = epoch(initial);
+        let changed = ffi::JitterTimingMs {
+            initial_ms: 60,
+            ..initial
+        };
+        let recovered = epoch(changed);
+        let apply = |serial: &mut Serial, epoch: &Arc<Epoch>| {
+            peer.binding.epoch.store(Some(Arc::clone(epoch)));
+            serial.apply_timing_epoch(peer, epoch);
+            peer.witness.observed_for_test(epoch)
+        };
+        let failed_write = catch_unwind(AssertUnwindSafe(|| {
+            let _write = peer.binding.timing_gate.write().unwrap();
+            panic!("fixture timing gate writer failed");
+        }));
+        let poison_ack = apply(serial, &poisoned);
+        peer.binding.timing_gate.clear_poison();
+
+        serial.apply_timing_epoch(peer, &displaced);
+        let displaced_ack = peer.witness.observed_for_test(&displaced);
+        peer.binding.live.store(false, Ordering::Release);
+        let stopped_ack = apply(serial, &stopped);
+        peer.binding.live.store(true, Ordering::Release);
+        let refused_ack = apply(serial, &refused);
+        let retained = serial.timing_uncertain && serial.settings.timing == Some(initial);
+        let same_ack = apply(serial, &same_after_failure);
+        let recovered_ack = apply(serial, &recovered);
+        let confirmed = failed_write.is_err()
+            && retained
+            && !serial.timing_uncertain
+            && serial.settings.timing == Some(changed);
+        peer.binding.epoch.store(None);
+        let _ = probe.result.send((
+            [
+                poison_ack,
+                displaced_ack,
+                stopped_ack,
+                refused_ack,
+                same_ack,
+                recovered_ack,
+            ],
+            confirmed,
+        ));
+        -1
+    }
+
+    let (result, observed) = std::sync::mpsc::channel();
+    let mut probe = Probe {
+        qso: ptr::null_mut(),
+        result,
+    };
+    let initial = ffi::JitterTimingMs {
+        minimum_ms: 20,
+        initial_ms: 40,
+        maximum_ms: 100,
+    };
+    let mut fixture = DirectPeer::open_with_timing(false, Some(initial));
+    probe.qso = fixture.qso;
+    // SAFETY: the fixture's destructor joins before the probe can be released.
+    assert_eq!(
+        unsafe {
+            fixture.api.peer_attach.unwrap()(
+                fixture.context,
+                fixture.qso,
+                Some(inspect),
+                ptr::from_mut(&mut probe).cast(),
+                &mut fixture.registration,
+            )
+        },
+        Status::Ok
+    );
+    let (acks, confirmed) = observed.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert_eq!(
+        acks,
+        [
+            Some(false),
+            None,
+            None,
+            Some(false),
+            Some(false),
+            Some(true)
+        ]
+    );
+    assert!(confirmed);
+}

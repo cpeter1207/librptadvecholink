@@ -155,17 +155,32 @@ struct LegacyOperation<'a> {
 }
 impl Drop for LegacyOperation<'_> {
     fn drop(&mut self) {
-        self.account.state.lock().unwrap().legacy_busy = false;
+        // Keep the poison visible to later admission while releasing this owner.
+        self.account
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .legacy_busy = false;
     }
 }
 impl Account {
     fn legacy(&self) -> Result<LegacyOperation<'_>, Status> {
+        self.legacy_state().map(|(operation, _)| operation)
+    }
+
+    fn legacy_state(
+        &self,
+    ) -> Result<(LegacyOperation<'_>, std::sync::MutexGuard<'_, State>), Status> {
         let lock = self.operation.lock().map_err(|_| Status::Failed)?;
-        self.state.lock().map_err(|_| Status::Failed)?.legacy_busy = true;
-        Ok(LegacyOperation {
-            account: self,
-            _lock: lock,
-        })
+        let mut state = self.state.lock().map_err(|_| Status::Failed)?;
+        state.legacy_busy = true;
+        Ok((
+            LegacyOperation {
+                account: self,
+                _lock: lock,
+            },
+            state,
+        ))
     }
 
     pub(crate) fn new(
@@ -357,13 +372,11 @@ pub(crate) unsafe extern "C" fn account_activate(
     let Some(account) = (unsafe { account.cast::<Account>().as_ref() }) else {
         return Status::Invalid;
     };
-    let Ok(_operation) = account.legacy() else {
+    let Ok((_operation, state)) = account.legacy_state() else {
         return Status::Failed;
     };
     let settings = {
-        let Ok(mut state) = account.state.lock() else {
-            return Status::Failed;
-        };
+        let mut state = state;
         if state.stopped {
             return Status::Closed;
         }
@@ -417,7 +430,7 @@ pub(crate) unsafe extern "C" fn account_reconfigure(
 }
 
 impl Account {
-    /// Commit an already validated snapshot while the caller owns operation.
+    /// Commit an already validated, unmanaged snapshot while the caller owns operation.
     /// Never hold state or driver locks across network work or host callbacks.
     fn apply_settings(&self, next: Option<Arc<PreparedSettings>>) -> Status {
         let (old, binding, activated) = {
@@ -427,13 +440,9 @@ impl Account {
             if state.stopped {
                 return Status::Closed;
             }
-            if state.settings.as_ref().is_some_and(|s| s.timing.is_some())
-                || next.as_ref().is_some_and(|s| s.timing.is_some())
-            {
+            // Both participants of a live timing lease retain managed settings.
+            if state.settings.as_ref().is_some_and(|s| s.timing.is_some()) {
                 return Status::Invalid;
-            }
-            if state.lease.is_some() {
-                return Status::Full;
             }
             (
                 state.settings.as_ref().map(Arc::clone),
@@ -533,9 +542,6 @@ pub(crate) unsafe extern "C" fn account_apply_prepared(
         }
         if state.settings.as_ref().is_some_and(|s| s.timing.is_some()) {
             return Status::Invalid;
-        }
-        if state.lease.is_some() {
-            return Status::Full;
         }
         if state.activated || state.generation != 0 {
             return Status::Invalid;
