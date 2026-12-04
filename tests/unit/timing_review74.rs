@@ -752,6 +752,10 @@ fn detached_timing_cannot_convert_an_active_legacy_account() {
     // SAFETY: The fixture holds both account allocations and the receipt is live.
     unsafe {
         let mut receipt = ffi::ExchangeReceipt::default();
+        assert_eq!(
+            exchange(f.account, next, 1, ptr::null_mut()),
+            Status::Invalid
+        );
         assert_eq!(exchange(f.account, next, 0, &mut receipt), Status::Invalid);
         assert_eq!(
             exchange(f.account, f.account, 1, &mut receipt),
@@ -765,6 +769,89 @@ fn detached_timing_cannot_convert_an_active_legacy_account() {
     let binding = target(&f).binding().unwrap();
     assert!(binding.current.load().timing.is_none());
     assert!(binding.epoch.load().is_none());
+    finalize(&f, next);
+    finish(f);
+}
+
+#[test]
+fn timing_exchange_rejects_handles_outside_their_activation_phase() {
+    let f = DirectPeer::registered(false, Some(tuple(40)), false);
+    let next = candidate(&f, 60, 240_000, "", "");
+    let fresh = candidate(&f, 80, 240_000, "", "");
+    let activate = f.api.account_activate.unwrap();
+    let stage = f.api.account_set_prepared_jitter.unwrap();
+    let exchange = f.api.account_exchange_prepared.unwrap();
+    let invalid = (Status::Invalid, 0, 0, 0);
+    let id = 25;
+
+    // SAFETY: The fixture owns both prepared handles and the writable receipt.
+    unsafe {
+        let mut receipt = ffi::ExchangeReceipt::default();
+        assert_eq!(exchange(next, fresh, id, &mut receipt), Status::Invalid);
+        // The live fixture already owns the UDP pair copied into this candidate.
+        assert_eq!(activate(next, None, ptr::null_mut()), Status::Failed);
+        assert_eq!(stage(next, &tuple(60)), Status::Invalid);
+    }
+    assert_eq!(poll(&f, next, id), invalid);
+    finalize(&f, next);
+    expect_receipt(&f, fresh, id, Status::Ok, 2);
+    finalize(&f, fresh);
+    finish(f);
+}
+
+#[test]
+fn poisoned_terminal_fence_refuses_a_timing_exchange() {
+    let f = DirectPeer::registered(false, Some(tuple(40)), false);
+    let next = candidate(&f, 60, 240_000, "", "");
+    let owner = target(&f);
+    let binding = owner.binding().unwrap();
+    let terminal = &binding.control.terminal;
+    assert!(
+        catch_unwind(AssertUnwindSafe(|| {
+            let _writer = terminal.ended.lock().unwrap();
+            panic!("fixture terminal writer failed");
+        }))
+        .is_err()
+    );
+    assert_eq!(poll(&f, next, 26), (Status::Closed, 0, 0, 0));
+    assert!(binding.epoch.load().is_none());
+    assert!(owner.state.lock().unwrap().lease.is_none());
+    assert_eq!(binding.current.load().timing.unwrap().initial_ms, 40);
+    finalize(&f, next);
+    finish(f);
+}
+
+#[test]
+fn failed_target_drain_retains_a_settled_exchange() {
+    let f = DirectPeer::registered(false, Some(tuple(40)), false);
+    let next = candidate(&f, 60, 240_000, "", "");
+    let owner = target(&f);
+    let binding = owner.binding().unwrap();
+    let id = 27;
+    expect_receipt(&f, next, id, Status::Ok, 2);
+    assert!(
+        catch_unwind(AssertUnwindSafe(|| {
+            let _writer = binding.timing_gate.write().unwrap();
+            panic!("fixture timing writer failed");
+        }))
+        .is_err()
+    );
+
+    // SAFETY: Both owners are allocated until the fixture verifies their cleanup.
+    unsafe {
+        assert_eq!(f.api.account_stop.unwrap()(f.account), Status::Failed);
+        assert_eq!(f.api.account_stop.unwrap()(next), Status::Full);
+    }
+    assert_eq!(poll(&f, next, id).0, Status::Ok);
+    {
+        let mut state = owner.state.lock().unwrap();
+        assert!(state.active.is_none() && state.undrained.is_none());
+        assert_eq!(state.drain, Some(Status::Failed));
+        // The real network and peer-free timing worker have finished. Only the fixture's
+        // deliberately poisoned verification guard denied the drain acknowledgment.
+        state.drain = Some(Status::Ok);
+    }
+    binding.timing_gate.clear_poison();
     finalize(&f, next);
     finish(f);
 }
