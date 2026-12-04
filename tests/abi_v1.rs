@@ -1,6 +1,6 @@
 //! Caller-visible lifecycle and fail-closed descriptor tests.
 use rptadv_echolink::{
-    ffi::{AccountConfig, ByteSpan, Descriptor, RuntimeConfig, Status},
+    ffi::{AccountConfig, ByteSpan, Descriptor, ExchangeReceipt, RuntimeConfig, Status},
     rptadv_echolink_descriptor_v1,
 };
 use std::{mem::size_of, ptr};
@@ -505,4 +505,121 @@ fn observer_ports_reject_invalid_handles_and_incomplete_records() {
         },
         Status::Invalid
     );
+}
+
+#[test]
+fn direct_timing_receipt_checks_extent_and_revision_before_writing() {
+    let api = unsafe { &*rptadv_echolink_descriptor_v1() };
+    let begin = api.account_exchange_prepared.unwrap();
+    let stage = api.account_set_prepared_jitter.unwrap();
+    assert_eq!(
+        unsafe { stage(ptr::null_mut(), ptr::null()) },
+        Status::Invalid
+    );
+    let mut short = 4_u32;
+    assert_eq!(
+        unsafe {
+            begin(
+                ptr::null_mut(),
+                ptr::null_mut(),
+                1,
+                ptr::from_mut(&mut short).cast(),
+            )
+        },
+        Status::Invalid
+    );
+    assert_eq!(short, 4);
+    let mut out = ExchangeReceipt {
+        attempt: 13,
+        abi_version: 2,
+        ..Default::default()
+    };
+    assert_eq!(
+        unsafe { begin(ptr::null_mut(), ptr::null_mut(), 1, &mut out) },
+        Status::Invalid
+    );
+    assert_eq!((out.attempt, out.abi_version), (13, 2));
+    out.abi_version = 1;
+    assert_eq!(
+        unsafe { begin(ptr::null_mut(), ptr::null_mut(), 1, &mut out) },
+        Status::Invalid
+    );
+    assert_eq!(
+        (
+            out.struct_size,
+            out.abi_version,
+            out.attempt,
+            out.account_generation,
+            out.outcome,
+            out.reserved
+        ),
+        (32, 1, 0, 0, 0, 0)
+    );
+}
+
+#[test]
+fn timing_exchange_requires_the_same_resource_bearing_context() {
+    let api = unsafe { &*rptadv_echolink_descriptor_v1() };
+    let context = || {
+        let mut handle = ptr::null_mut();
+        assert_eq!(
+            unsafe { api.context_create.unwrap()(&RuntimeConfig::default(), &mut handle) },
+            Status::Ok
+        );
+        handle
+    };
+    let disabled = |context| {
+        let mut account = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                api.account_prepare.unwrap()(
+                    context,
+                    &AccountConfig::default(),
+                    ptr::null(),
+                    &mut account,
+                )
+            },
+            Status::Ok
+        );
+        account
+    };
+    let first = context();
+    let second = context();
+    let target = disabled(first);
+    let same = disabled(first);
+    let separate = disabled(second);
+    let timing = rptadv_echolink::ffi::JitterTimingMs {
+        minimum_ms: 20,
+        initial_ms: 40,
+        maximum_ms: 100,
+    };
+    assert_eq!(
+        unsafe { api.account_set_prepared_jitter.unwrap()(same, &timing) },
+        Status::Unsupported
+    );
+    let begin = api.account_exchange_prepared.unwrap();
+    for (other, ticket, expected) in [
+        (same, 1, Status::Unsupported),
+        (separate, 1, Status::Invalid),
+        (same, 0, Status::Invalid),
+        (ptr::null_mut(), 1, Status::Invalid),
+    ] {
+        let mut out = ExchangeReceipt {
+            attempt: 9,
+            account_generation: 2,
+            outcome: 2,
+            ..Default::default()
+        };
+        assert_eq!(unsafe { begin(target, other, ticket, &mut out) }, expected);
+        assert_eq!(
+            (out.attempt, out.account_generation, out.outcome),
+            (0, 0, 0)
+        );
+    }
+    for account in [target, same, separate] {
+        unsafe { api.account_destroy.unwrap()(account) };
+    }
+    for context in [first, second] {
+        unsafe { api.context_destroy.unwrap()(context) };
+    }
 }

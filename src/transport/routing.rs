@@ -127,6 +127,8 @@ impl Route {
 /// not resolved by trusting a represented sender or assuming a fixed remote UDP port.
 pub struct Router {
     pub(crate) account: Account,
+    #[cfg(test)]
+    pub(crate) policy_updates: usize,
     maximum_pending: usize,
     setup_timeout: Duration,
     next: u64,
@@ -139,6 +141,10 @@ impl Router {
     /// Keep routes, pending tokens and generation history while replacing the
     /// already-validated future admission limits and setup timeout.
     pub(crate) fn update_policy(&mut self, settings: &crate::account::settings::PreparedSettings) {
+        #[cfg(test)]
+        {
+            self.policy_updates += 1;
+        }
         self.account.update_policy(settings);
         self.maximum_pending = settings.as_abi().policy.max_pending_handshakes as usize;
         self.setup_timeout =
@@ -152,6 +158,8 @@ impl Router {
         }
         Some(Self {
             account,
+            #[cfg(test)]
+            policy_updates: 0,
             maximum_pending: maximum_pending as usize,
             setup_timeout,
             next: 0,

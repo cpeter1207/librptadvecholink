@@ -117,6 +117,13 @@ impl Receiver {
         }
     }
 
+    pub(crate) fn set_delays(
+        &mut self,
+        timing: crate::ffi::JitterTimingMs,
+    ) -> Result<(), MediaError> {
+        self.playout.set_delays(timing)
+    }
+
     /// Copy only on this connection's serial owner, never from an audio callback.
     pub fn observe(&self, now: Instant) -> Result<Observation, MediaError> {
         Ok(Observation {

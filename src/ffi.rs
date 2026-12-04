@@ -16,6 +16,57 @@ pub struct Descriptor {
     /// Retain a metadata-only observer before QSO destruction.
     pub peer_egress_observer:
         Option<unsafe extern "C" fn(*const Qso, *mut EgressObserver) -> Status>,
+    /// Stage an explicit tuple on a dormant direct account.
+    pub account_set_prepared_jitter:
+        Option<unsafe extern "C" fn(*mut Account, *const JitterTimingMs) -> Status>,
+    /// Begin or poll a retained direct-account policy exchange.
+    pub account_exchange_prepared: Option<
+        unsafe extern "C" fn(*mut Account, *mut Account, u64, *mut ExchangeReceipt) -> Status,
+    >,
+}
+/// Direct QSO playout policy in milliseconds on its 8 kHz source clock.
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct JitterTimingMs {
+    /// Smallest adaptive delay.
+    pub minimum_ms: u32,
+    /// Delay on the next priming cycle.
+    pub initial_ms: u32,
+    /// Largest adaptive delay.
+    pub maximum_ms: u32,
+}
+impl JitterTimingMs {
+    pub(crate) fn delays(self) -> [u32; 3] {
+        [self.minimum_ms, self.initial_ms, self.maximum_ms]
+    }
+}
+/// Caller-sized receipt of an observed direct-account exchange.
+#[repr(C)]
+pub struct ExchangeReceipt {
+    /// Caller-provided writable extent, at least 32 bytes.
+    pub struct_size: u32,
+    /// Exact ABI revision, one.
+    pub abi_version: u32,
+    /// Accepted caller ticket, or zero before acceptance.
+    pub attempt: u64,
+    /// Original live binding generation.
+    pub account_generation: u64,
+    /// Empty=0, pending=1, exchanged=2, restored=3, uncertain=4, drained=5.
+    pub outcome: u32,
+    /// Zero.
+    pub reserved: u32,
+}
+impl Default for ExchangeReceipt {
+    fn default() -> Self {
+        Self {
+            struct_size: std::mem::size_of::<Self>() as u32,
+            abi_version: 1,
+            attempt: 0,
+            account_generation: 0,
+            outcome: 0,
+            reserved: 0,
+        }
+    }
 }
 impl Deref for Descriptor {
     type Target = ReleasedDescriptor;

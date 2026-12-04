@@ -158,6 +158,7 @@ pub struct Packetizer {
     encoder_base: u64,
     codec: Codec,
     gain: f32,
+    peak_gain: f32,
     pcm: [f32; FRAMES],
     buffered: usize,
     pending: Option<EncodedPacket>,
@@ -195,6 +196,7 @@ impl Packetizer {
             encoder_base: 0,
             codec,
             gain,
+            peak_gain: 1.0,
             pcm: [0.0; FRAMES],
             buffered: 0,
             pending: None,
@@ -291,6 +293,7 @@ impl Packetizer {
         self.real = 0;
         self.wire = 0;
         self.encoder_base = 0;
+        self.peak_gain = 1.0;
         Ok(())
     }
 
@@ -316,9 +319,30 @@ impl Packetizer {
         let mut encoded = [0; MAX_ENCODED];
         // Wire padding is already explicit PCM. The generic finite-flush operation
         // rounds to codec units, not EchoLink's four-unit packet, so do not use it.
+        // The codec quantizes to signed PCM. Measure the complete 80 ms
+        // packet after account gain so a late peak cannot flatten earlier
+        // samples. Keep accepted input intact for a failed encoding attempt.
+        let mut pcm = self.pcm;
+        let mut peak = 0.0_f32;
+        for sample in &mut pcm {
+            if sample.is_finite() {
+                peak = peak.max(sample.abs());
+            } else {
+                *sample = 0.0;
+            }
+        }
+        let ceiling = if peak > 1.0 { 0.9 / peak } else { 1.0 };
+        let mut peak_gain = self.peak_gain.min(ceiling);
+        if peak_gain < 1.0 {
+            for sample in &mut pcm {
+                *sample *= peak_gain;
+                // Recover to unity over at most 100 ms at the 8 kHz codec rate.
+                peak_gain = (peak_gain + 1.0 / 800.0).min(ceiling);
+            }
+        }
         let result = self
             .encoder
-            .encode(&self.pcm, &mut encoded, false)
+            .encode(&pcm, &mut encoded, false)
             .map_err(MediaError::Provider)?;
         if result.consumed_frames != FRAMES
             || result.packet_frames != FRAMES as u32
@@ -359,6 +383,7 @@ impl Packetizer {
             .checked_add(FRAMES as u64)
             .ok_or(MediaError::Contract)?;
         self.buffered = 0;
+        self.peak_gain = peak_gain;
         Ok(())
     }
 }

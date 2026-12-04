@@ -1,9 +1,9 @@
 [package]
 name = "librptadvecholink"
-version = "0.1.0-alpha2"
+version = "0.1.0-alpha3"
 edition = "2024"
 rust-version = "1.85"
-license = "GPL-2.0-only"
+license = "GPL-2.0-or-later"
 publish = false
 description = "EchoLink protocol provider for RPT Advanced"
 
@@ -19,11 +19,12 @@ md-5 = "=0.10.6"
 libloading = "0.8"
 libc = "0.2"
 rptadv-codec-client = { git = "https://github.com/cpeter1207/rptadv-codec-adapters", rev = "becbff939a0817cc91df6dcb0d40e85e381ec87b" }
-rptadv-jitter-client = { git = "https://github.com/cpeter1207/rpt_advanced", rev = "a151c00450937c5316607c80cd37bbedb12fc5e0" }
+rptadv-jitter-client = { git = "https://github.com/cpeter1207/rpt_advanced", rev = "24a050878a4794138e0ecad346a63e7eca3d4292" }
 rptadv-peer-support = { git = "https://github.com/cpeter1207/rpt_advanced", rev = "4d71bb06c37df9bf30327d45f986722b38f37f9c" }
 rtp = "=0.12.0"
 rtcp = "=0.12.0"
 webrtc-util = { version = "=0.10.0", default-features = false, features = ["marshal"] }
+zeroize = "=1.9.0"
 tokio = { version = "=1.48.0", features = ["rt-multi-thread", "net", "time", "sync", "io-util", "macros"] }
 
 [dev-dependencies]

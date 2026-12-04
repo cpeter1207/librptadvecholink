@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0-only */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /** @file Independent four-frame upstream libspeex wire probe; test-only. */
 #include <speex/speex.h>
 #include <stdint.h>

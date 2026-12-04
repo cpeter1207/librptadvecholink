@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0-only */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /** @file
  * @brief Sized EchoLink provider lifecycle and serial-owner ABI.
  * All operations run off audio. Caller buffers are borrowed only during the call.
@@ -23,7 +23,7 @@ enum rptadv_echolink_result {
     RPTADV_ECHOLINK_UNSUPPORTED = 3, /**< Capability unavailable. */
     RPTADV_ECHOLINK_INVALID = 4, /**< Invalid argument or sized record. */
     RPTADV_ECHOLINK_CLOSED = 5, /**< Session is closed. */
-    RPTADV_ECHOLINK_FAILED = 6 /**< Unrecoverable owner/setup failure. */
+    RPTADV_ECHOLINK_FAILED = 6 /**< Operation failed. For a timing exchange, inspect its receipt. */
 };
 /** Opaque provider runtime owner. */
 struct rptadv_echolink_context;
@@ -289,6 +289,21 @@ struct rptadv_echolink_egress_observer_v1 {
 };
 
 /** Sized lifecycle, network, prepared-media and optional retirement operations. */
+struct rptadv_echolink_jitter_timing_ms {
+    uint32_t minimum_ms; /**< Smallest adaptive delay. */
+    uint32_t initial_ms; /**< Next priming delay. */
+    uint32_t maximum_ms; /**< Largest adaptive delay. */
+};
+/** Checked outcome of the exact account pair and positive caller ticket. */
+struct rptadv_echolink_exchange_receipt {
+    uint32_t struct_size; /**< Writable extent, at least 32 bytes. */
+    uint32_t abi_version; /**< One. */
+    uint64_t attempt; /**< Accepted ticket, zero on pre-admission refusal. */
+    uint64_t account_generation; /**< Original target binding. */
+    uint32_t outcome; /**< See the status/outcome pairs at account_exchange_prepared. */
+    uint32_t reserved; /**< Zero. */
+};
+/** Complete descriptor with optional trailing operations. */
 struct rptadv_echolink_descriptor_v1 {
     uint32_t struct_size; /**< Complete readable table size. */
     uint32_t abi_version; /**< One. */
@@ -387,11 +402,32 @@ struct rptadv_echolink_descriptor_v1 {
      * The observer remains valid after actual account/context destruction. */
     rptadv_echolink_status (*peer_egress_observer)(const struct rptadv_echolink_qso *,
         struct rptadv_echolink_egress_observer_v1 *);
+    /** Validate and stage the tuple on an unreserved dormant direct account. */
+    rptadv_echolink_status (*account_set_prepared_jitter)(struct rptadv_echolink_account *,
+        const struct rptadv_echolink_jitter_timing_ms *);
+    /** Begin or poll a direct timing exchange. Check descriptor ABI version 1, the
+     * RPTADV_ECHOLINK_DESCRIPTOR_TIMING_MIN_SIZE extent and both timing pointers first.
+     * Supply a writable receipt with struct_size >= 32 and abi_version = 1.
+     * Forward tickets range from 1 through UINT64_MAX-1 and must exceed the target's
+     * accepted high-water mark. A higher ticket on the same pair may invert Ok/2.
+     * Outcome 0 denotes an empty refusal on a valid receipt. Pending/1 keeps both
+     * handles reserved. Ok/2 confirms that direction's exchange. Failed/3 confirms
+     * the settings serving immediately before this ticket; for a failed inverse,
+     * those are the forward settings. Exact polls of 2 or 3 remain historical.
+     * Stop the dormant side to finalize a settled pair. Failed/4 retains both
+     * handles and the original ticket. Stop the target to drain unsettled work.
+     * Closed/5 permits disposal only after that drain and grants no restoration credit. */
+    rptadv_echolink_status (*account_exchange_prepared)(struct rptadv_echolink_account *,
+        struct rptadv_echolink_account *, uint64_t, struct rptadv_echolink_exchange_receipt *);
 };
 /** Minimum readable descriptor for the complete optional egress pair. */
 #define RPTADV_ECHOLINK_DESCRIPTOR_EGRESS_MIN_SIZE \
     (offsetof(struct rptadv_echolink_descriptor_v1, peer_egress_observer) + \
      sizeof(((struct rptadv_echolink_descriptor_v1 *)0)->peer_egress_observer))
+/** Minimum readable extent for the optional managed timing pair. */
+#define RPTADV_ECHOLINK_DESCRIPTOR_TIMING_MIN_SIZE \
+    (offsetof(struct rptadv_echolink_descriptor_v1, account_exchange_prepared) + \
+     sizeof(((struct rptadv_echolink_descriptor_v1 *)0)->account_exchange_prepared))
 /** Borrow the immutable table while the DSO remains loaded. */
 const struct rptadv_echolink_descriptor_v1 *rptadv_echolink_descriptor_v1(void);
 #ifdef __cplusplus

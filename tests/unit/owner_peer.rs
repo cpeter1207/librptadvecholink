@@ -16,25 +16,52 @@ use settings_fixture::{secrets, settings, span};
 mod codec_fault;
 
 /// The same three directory transactions as account_settings' direct fixture.
-struct DirectPeer {
+pub(in crate::owner) struct DirectPeer {
     api: &'static ffi::Descriptor,
     context: *mut ffi::Context,
-    account: *mut ffi::Account,
+    pub(in crate::owner) account: *mut ffi::Account,
     qso: *mut ffi::Qso,
     registration: *mut ffi::Registration,
     directory: Option<std::thread::JoinHandle<()>>,
+    closing: std::sync::mpsc::Sender<()>,
 }
 impl DirectPeer {
     fn open() -> Self {
         Self::with_proxy(false)
     }
     fn with_proxy(proxy: bool) -> Self {
+        Self::open_with_timing(proxy, None)
+    }
+    fn open_with_timing(proxy: bool, timing: Option<ffi::JitterTimingMs>) -> Self {
+        let mut result = Self::registered(proxy, timing, false);
+        assert_eq!(
+            unsafe { result.api.dial.unwrap()(result.account, 123456, &mut result.qso) },
+            Status::Ok
+        );
+        result
+    }
+    pub(in crate::owner) fn registered(
+        proxy: bool,
+        timing: Option<ffi::JitterTimingMs>,
+        two_nodes: bool,
+    ) -> Self {
+        Self::registered_with_callback(proxy, timing, two_nodes, None, ptr::null_mut())
+    }
+    fn registered_with_callback(
+        proxy: bool,
+        timing: Option<ffi::JitterTimingMs>,
+        two_nodes: bool,
+        callback: Option<ffi::EventFn>,
+        opaque: *mut c_void,
+    ) -> Self {
         let api = unsafe { &*crate::rptadv_echolink_descriptor_v1() };
+        // A blocked host event must leave the single configured worker available to the network.
         let context = context::resource_context(api);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(!proxy).unwrap();
         let proxy_port = listener.local_addr().unwrap().port();
         let address = listener.local_addr().unwrap().to_string();
+        let (closing, teardown) = std::sync::mpsc::channel();
         let directory = std::thread::spawn(move || {
             if proxy {
                 let mut socket = proxy_login::registered(&listener);
@@ -47,17 +74,27 @@ impl DirectPeer {
                 proxy_login::end_directory(&mut socket, b"OK");
                 return;
             }
-            for (lines, response) in [
-                (4, b"OK".as_slice()),
-                (1, b"@@@\n1\nW1XYZ-R\nPeer\n123456\n127.0.0.2\n+++\n"),
-                (3, b"OK"),
-            ] {
-                let deadline = Instant::now() + Duration::from_secs(3);
+            let stations = if two_nodes {
+                b"@@@\n2\nW1XYZ-R\nPeer\n123456\n127.0.0.2\nW2XYZ-R\nPeer two\n123457\n127.0.0.3\n+++\n".as_slice()
+            } else {
+                b"@@@\n1\nW1XYZ-R\nPeer\n123456\n127.0.0.2\n+++\n".as_slice()
+            };
+            for (lines, response) in [(4, b"OK".as_slice()), (1, stations), (3, b"OK")] {
+                // Login and directory requests start at activation. Logout is only due at teardown.
+                let mut deadline = (lines != 3).then(|| Instant::now() + Duration::from_secs(3));
                 let mut socket = loop {
                     match listener.accept() {
                         Ok((socket, _)) => break socket,
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                            assert!(Instant::now() < deadline);
+                            if deadline.is_none()
+                                && !matches!(
+                                    teardown.try_recv(),
+                                    Err(std::sync::mpsc::TryRecvError::Empty)
+                                )
+                            {
+                                deadline = Some(Instant::now() + Duration::from_secs(3));
+                            }
+                            assert!(deadline.is_none_or(|end| Instant::now() < end));
                             std::thread::sleep(Duration::from_millis(2));
                         }
                         Err(error) => panic!("directory accept: {error}"),
@@ -74,12 +111,20 @@ impl DirectPeer {
                 socket.write_all(response).unwrap();
             }
         });
-        let audio = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let port = audio.local_addr().unwrap().port();
-        let control = std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, port + 1)).unwrap();
         let servers = [span(&address)];
         let mut config = settings("K1ABC-R", "Loopback", &servers, &[]);
-        config.transport.audio_port = port;
+        let sockets = (!proxy).then(|| {
+            // SAFETY: the fixture owns the context returned by its descriptor.
+            let owner = unsafe { &*context.cast::<crate::Context>() };
+            let sockets = owner
+                .runtime
+                .block_on(crate::transport::direct::DirectSockets::bind_test_pair());
+            config.transport.audio_port = sockets
+                .local_addr(crate::wire::Channel::Audio)
+                .unwrap()
+                .port();
+            Arc::new(sockets)
+        });
         config.transport.kind = u32::from(proxy);
         config.transport.proxy_host = span("127.0.0.1");
         config.transport.proxy_port = proxy_port;
@@ -95,17 +140,34 @@ impl DirectPeer {
             },
             Status::Ok
         );
-        drop((audio, control));
-        let mut result = Self {
+        if let Some(tuple) = timing {
+            assert_eq!(
+                unsafe { api.account_set_prepared_jitter.unwrap()(account, &tuple) },
+                Status::Ok
+            );
+        }
+        if let Some(sockets) = &sockets {
+            // Keep both real sockets occupied until activation acquires its own reference.
+            // SAFETY: the fixture owns the prepared account returned by its descriptor.
+            let owner = unsafe { &*account.cast::<crate::owner::Account>() };
+            owner
+                .state
+                .lock()
+                .unwrap()
+                .direct
+                .push(Arc::downgrade(sockets));
+        }
+        let result = Self {
             api,
             context,
             account,
             qso: ptr::null_mut(),
             registration: ptr::null_mut(),
             directory: Some(directory),
+            closing,
         };
         assert_eq!(
-            unsafe { api.account_activate.unwrap()(account, None, ptr::null_mut()) },
+            unsafe { api.account_activate.unwrap()(account, callback, opaque) },
             Status::Ok
         );
         let mut observation = ffi::AccountObservation {
@@ -117,15 +179,12 @@ impl DirectPeer {
             (unsafe { api.account_observe.unwrap()(account, &mut observation) }) == Status::Ok
                 && observation.fresh != 0
         }));
-        assert_eq!(
-            unsafe { api.dial.unwrap()(account, 123456, &mut result.qso) },
-            Status::Ok
-        );
         result
     }
 }
 impl Drop for DirectPeer {
     fn drop(&mut self) {
+        let _ = self.closing.send(());
         unsafe {
             if !self.registration.is_null() {
                 self.api.peer_detach.unwrap()(self.registration);
@@ -477,6 +536,10 @@ fn binding_for_test(
         generation: original.generation,
         live: std::sync::atomic::AtomicBool::new(true),
         drivers: std::sync::Mutex::new(Vec::new()),
+        epoch: Default::default(),
+        timing_gate: Default::default(),
+        changed: Default::default(),
+        loss_epoch: Default::default(),
         first_failure: std::sync::Mutex::new(None),
         available: std::sync::atomic::AtomicBool::new(true),
     })
@@ -511,15 +574,20 @@ fn account_bridge_revalidates_accepted_work_before_publishing_a_qso() {
             );
             let (stopping, stop) = tokio::sync::watch::channel(false);
             if case == 4 {
-                let (input, output) = tokio::sync::mpsc::channel(1);
-                input
-                    .send(NetworkEvent::Directory {
-                        state: DirectoryState::Registering,
-                        fresh: true,
-                        failures: 0,
-                    })
-                    .await
-                    .unwrap();
+                let (input, output) = tokio::sync::mpsc::channel(2);
+                for (state, fresh, failures) in [
+                    (DirectoryState::Registering, true, 0),
+                    (DirectoryState::Retrying, false, 1),
+                ] {
+                    input
+                        .send(NetworkEvent::Directory {
+                            state,
+                            fresh,
+                            failures,
+                        })
+                        .await
+                        .unwrap();
+                }
                 drop(input);
                 crate::owner::bridge(binding, output, stop, callback).await;
             } else {
@@ -553,7 +621,7 @@ fn account_bridge_revalidates_accepted_work_before_publishing_a_qso() {
             *events.lock().unwrap(),
             match case {
                 1 => vec![(0, Status::Invalid)],
-                4 => vec![(0, Status::Pending)],
+                4 => vec![(0, Status::Pending), (0, Status::Failed)],
                 _ => Vec::new(),
             },
             "case {case} must not publish a stale or stopping QSO"
@@ -749,6 +817,10 @@ fn real_account_io_failure_preserves_reload_errors_and_retirement_ownership() {
         );
         if abort_bridge {
             assert!(account.state.lock().unwrap().active.is_none());
+            assert_eq!(
+                unsafe { fixture.api.account_stop.unwrap()(fixture.account) },
+                Status::Failed
+            );
         } else {
             assert!(
                 account
@@ -855,7 +927,7 @@ fn serial_direct_sends_preserve_readiness_credit_and_the_original_os_failure() {
     use crate::transport::direct::DirectSockets;
     struct Probe {
         qso: *mut ffi::Qso,
-        pending: bool,
+        idle: Option<tokio::runtime::Handle>,
         result: std::sync::mpsc::Sender<Result<(), String>>,
     }
     unsafe extern "C" fn step(opaque: *mut c_void) -> i32 {
@@ -863,13 +935,14 @@ fn serial_direct_sends_preserve_readiness_credit_and_the_original_os_failure() {
         let result = catch_unwind(AssertUnwindSafe(|| {
             let peer = unsafe { &*probe.qso.cast::<Peer>() };
             let serial = unsafe { (*peer.serial.get()).as_mut() }.unwrap();
-            if probe.pending {
+            if let Some(idle) = &probe.idle {
                 use std::{
                     future::Future,
                     task::{Context, Poll, Waker},
                 };
-                // No await/yield on this sole worker: these genuine new sockets
-                // have not received their first reactor readiness notification.
+                // The test owns this current-thread reactor and never drives it. Its real
+                // loopback sockets cannot receive readiness credit before this first send.
+                let _entered = idle.enter();
                 let mut bind = std::pin::pin!(DirectSockets::bind(
                     "127.0.0.1:0".parse().unwrap(),
                     "127.0.0.1:0".parse().unwrap()
@@ -943,6 +1016,10 @@ fn serial_direct_sends_preserve_readiness_credit_and_the_original_os_failure() {
         let _ = probe.result.send(result);
         -1
     }
+    let idle = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .build()
+        .unwrap();
     for pending in [true, false] {
         let mut fixture = DirectPeer::open();
         if !pending {
@@ -971,7 +1048,7 @@ fn serial_direct_sends_preserve_readiness_credit_and_the_original_os_failure() {
         let (result, observed) = std::sync::mpsc::channel();
         let probe = Probe {
             qso: fixture.qso,
-            pending,
+            idle: pending.then(|| idle.handle().clone()),
             result,
         };
         assert_eq!(
@@ -997,27 +1074,31 @@ fn serial_direct_sends_preserve_readiness_credit_and_the_original_os_failure() {
 
 #[test]
 fn proxy_credit_keeps_the_exact_control_packet_until_the_writer_resumes() {
+    use crate::transport::proxy::{FlushOutcome, ProxyOutput, ProxyWriter};
     struct Probe {
+        output: ProxyOutput,
         qso: *mut ffi::Qso,
         phase: AtomicUsize,
         result: std::sync::mpsc::Sender<Result<(), String>>,
     }
     unsafe extern "C" fn step(opaque: *mut c_void) -> i32 {
         let probe = unsafe { &*opaque.cast::<Probe>() };
-        let phase = probe.phase.fetch_add(1, Ordering::AcqRel);
+        let phase = probe.phase.load(Ordering::Acquire);
+        if phase == 1 {
+            return 0;
+        }
         let result = catch_unwind(AssertUnwindSafe(|| {
             let peer = unsafe { &*probe.qso.cast::<Peer>() };
             let serial = unsafe { (*peer.serial.get()).as_mut() }.unwrap();
             if phase == 0 {
-                let PeerTransport::Proxy(output) = &serial.transport else {
-                    panic!("selected Proxy transport missing")
-                };
-                let output = output.clone();
+                assert!(matches!(serial.transport, PeerTransport::Proxy(_)));
+                // Only the test thread advances this real Proxy writer.
+                serial.transport = PeerTransport::Proxy(probe.output.clone());
                 serial.queue_control(peer, false);
                 let packet = serial.control.as_ref().unwrap().clone();
                 let mut queued = 0;
                 loop {
-                    match output.try_queue(
+                    match probe.output.try_queue(
                         ProxyRecord {
                             kind: ProxyKind::UdpControl,
                             address: peer.identity.address,
@@ -1044,6 +1125,7 @@ fn proxy_credit_keeps_the_exact_control_packet_until_the_writer_resumes() {
                     serial.writable,
                     Some(crate::transport::driver::PeerWritable::Proxy { .. })
                 ));
+                probe.phase.store(1, Ordering::Release);
             } else {
                 assert!(
                     serial.control.is_none(),
@@ -1060,8 +1142,10 @@ fn proxy_credit_keeps_the_exact_control_packet_until_the_writer_resumes() {
         }
     }
     let mut fixture = DirectPeer::with_proxy(true);
+    let mut writer = ProxyWriter::new(tokio::io::sink());
     let (result, observed) = std::sync::mpsc::channel();
     let probe = Probe {
+        output: writer.output(),
         qso: fixture.qso,
         phase: AtomicUsize::new(0),
         result,
@@ -1078,11 +1162,20 @@ fn proxy_credit_keeps_the_exact_control_packet_until_the_writer_resumes() {
         },
         Status::Ok
     );
+    let full = proxy_login::wait(|| probe.phase.load(Ordering::Acquire) == 1);
+    let queued = probe.output.observe().admitted;
+    let runtime = unsafe { &*fixture.context.cast::<crate::Context>() };
+    let sent = runtime.runtime.block_on(writer.flush_one(Instant::now()));
+    let admitted = full && proxy_login::wait(|| probe.output.observe().admitted == queued + 1);
+    // Verify the empty control slot only after the owner independently retried its send.
+    probe.phase.store(2, Ordering::Release);
+    unsafe { fixture.api.peer_wake.unwrap()(fixture.registration) };
     let result = observed.recv_timeout(Duration::from_secs(3));
     unsafe { fixture.api.peer_detach.unwrap()(fixture.registration) };
     fixture.registration = ptr::null_mut();
     result.unwrap().unwrap();
-    assert!(probe.phase.load(Ordering::Acquire) >= 2);
+    assert_eq!(sent, Ok(FlushOutcome::Sent));
+    assert!(admitted);
 }
 
 #[test]
@@ -1307,4 +1400,444 @@ fn retired_serial_turn_and_failed_capabilities_cannot_enter_the_host() {
     unsafe { fixture.api.peer_detach.unwrap()(fixture.registration) };
     fixture.registration = ptr::null_mut();
     result.unwrap().unwrap();
+}
+
+#[test]
+fn managed_refusal_uncertainty_and_terminal_drain_keep_the_original_pair() {
+    use std::sync::atomic::AtomicBool;
+    let tuple = ffi::JitterTimingMs {
+        minimum_ms: 20,
+        initial_ms: 40,
+        maximum_ms: 100,
+    };
+    let edit = ffi::JitterTimingMs {
+        minimum_ms: 40,
+        initial_ms: 80,
+        maximum_ms: 120,
+    };
+    struct Gate {
+        held: AtomicBool,
+        entered: AtomicBool,
+    }
+    unsafe extern "C" fn hold(context: *mut c_void) -> i32 {
+        let gate = unsafe { &*context.cast::<Gate>() };
+        gate.entered.store(true, Ordering::Release);
+        while gate.held.load(Ordering::Acquire) {
+            std::thread::park_timeout(Duration::from_millis(1));
+        }
+        0
+    }
+    struct Release<'a>(&'a Gate);
+    impl Drop for Release<'_> {
+        fn drop(&mut self) {
+            self.0.held.store(false, Ordering::Release);
+        }
+    }
+    for mode in 0..5 {
+        let gate = Gate {
+            held: AtomicBool::new(true),
+            entered: AtomicBool::new(false),
+        };
+        let mut fixture = DirectPeer::open_with_timing(false, Some(tuple));
+        let release = Release(&gate);
+        let account = unsafe { &*fixture.account.cast::<crate::owner::Account>() };
+        let binding = account.binding().unwrap();
+        let api = fixture.api;
+        let stage = api.account_set_prepared_jitter.unwrap();
+        let exchange = api.account_exchange_prepared.unwrap();
+        let mut candidate = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                api.account_prepare.unwrap()(
+                    fixture.context,
+                    binding.settings.as_abi(),
+                    &secrets("fixture-password"),
+                    &mut candidate,
+                )
+            },
+            Status::Ok
+        );
+        assert_eq!(
+            unsafe { api.account_apply_prepared.unwrap()(fixture.account, candidate) },
+            Status::Invalid
+        );
+        assert_eq!(unsafe { stage(candidate, &edit) }, Status::Ok);
+        assert_eq!(
+            unsafe {
+                api.peer_attach.unwrap()(
+                    fixture.context,
+                    fixture.qso,
+                    Some(hold),
+                    ptr::from_ref(&gate).cast_mut().cast(),
+                    &mut fixture.registration,
+                )
+            },
+            Status::Ok
+        );
+        assert!(proxy_login::wait(|| gate.entered.load(Ordering::Acquire)));
+        let mut out = ffi::ExchangeReceipt::default();
+        assert_eq!(
+            unsafe { exchange(fixture.account, candidate, 7, &mut out) },
+            Status::Pending
+        );
+        let generation = out.account_generation;
+        assert_eq!(
+            unsafe { exchange(candidate, fixture.account, 8, &mut out) },
+            Status::Full
+        );
+        assert_eq!((out.attempt, out.outcome), (0, 0));
+        assert_eq!(
+            unsafe { api.account_activate.unwrap()(candidate, None, ptr::null_mut()) },
+            Status::Full
+        );
+        unsafe { api.account_destroy.unwrap()(candidate) };
+        assert_eq!(
+            unsafe { api.account_stop.unwrap()(candidate) },
+            Status::Full
+        );
+        let wait_for = |expected: u32, out: &mut ffi::ExchangeReceipt| {
+            assert!(proxy_login::wait(|| {
+                let status = unsafe { exchange(fixture.account, candidate, 7, out) };
+                status != Status::Full && out.outcome == expected
+            }));
+            assert_eq!((out.attempt, out.account_generation), (7, generation));
+        };
+        if matches!(mode, 0 | 4) {
+            // Inject one negative acknowledgement at the existing owner-receipt boundary.
+            // Compensation must then obtain a fresh acknowledgement from the actual QSO.
+            let forward = binding.epoch.load_full().unwrap();
+            let peer = unsafe { &*fixture.qso.cast::<Peer>() };
+            let gated = binding.timing_gate.write().unwrap();
+            peer.witness.record(&forward, false);
+            binding.changed.notify_one();
+            // The timing gate protects the refusal from a forward reapply while the serial
+            // callback returns. Only the newly published compensation epoch may receive credit.
+            drop(release);
+            assert!(proxy_login::wait(|| binding
+                .epoch
+                .load()
+                .as_ref()
+                .is_some_and(|v| !Arc::ptr_eq(v, &forward))));
+            if mode == 4 {
+                let restore = binding.epoch.load_full().unwrap();
+                peer.witness.record(&restore, false);
+                binding.changed.notify_one();
+                wait_for(4, &mut out);
+                assert_eq!(
+                    unsafe { api.account_stop.unwrap()(candidate) },
+                    Status::Full
+                );
+            }
+            drop(gated);
+            unsafe { api.peer_wake.unwrap()(fixture.registration) };
+            wait_for(3, &mut out);
+            assert_eq!(
+                unsafe { exchange(fixture.account, candidate, 7, &mut out) },
+                Status::Failed
+            );
+        } else {
+            if mode > 1 {
+                // Drive the existing account transport-loss transition on the retained generation.
+                binding.failure(
+                    super::super::TransportFailure::Io(std::io::ErrorKind::ConnectionReset),
+                    None,
+                );
+                wait_for(4, &mut out);
+                assert_eq!(
+                    unsafe { api.account_stop.unwrap()(candidate) },
+                    Status::Full
+                );
+            }
+            if mode == 3 {
+                account
+                    .state
+                    .lock()
+                    .unwrap()
+                    .active
+                    .as_ref()
+                    .unwrap()
+                    .bridge
+                    .abort();
+            }
+            let address = fixture.account.addr();
+            std::thread::scope(|scope| {
+                let stopped = scope.spawn(move || unsafe {
+                    api.account_stop.unwrap()(address as *mut ffi::Account)
+                });
+                assert!(proxy_login::wait(|| !binding.live.load(Ordering::Acquire)));
+                wait_for(if mode == 1 { 1 } else { 4 }, &mut out);
+                drop(release);
+                assert_eq!(
+                    stopped.join().unwrap(),
+                    if mode == 3 {
+                        Status::Failed
+                    } else {
+                        Status::Ok
+                    }
+                );
+            });
+            wait_for(if mode == 3 { 4 } else { 5 }, &mut out);
+            if mode == 3 {
+                assert_eq!(
+                    unsafe { api.account_stop.unwrap()(fixture.account) },
+                    Status::Failed
+                );
+                assert_eq!(
+                    unsafe { api.account_stop.unwrap()(candidate) },
+                    Status::Full
+                );
+                unsafe { api.account_destroy.unwrap()(candidate) };
+                wait_for(4, &mut out);
+                continue;
+            }
+        }
+        assert_eq!(unsafe { api.account_stop.unwrap()(candidate) }, Status::Ok);
+        unsafe { api.account_destroy.unwrap()(candidate) };
+    }
+}
+
+#[path = "timing_review74.rs"]
+mod timing_review74;
+
+#[test]
+fn legacy_retirement_retains_unconfirmed_driver_owners() {
+    for panics in [false, true] {
+        let fixture = DirectPeer::registered(false, None, false);
+        // SAFETY: the fixture owns the active account until its destructor.
+        let account = unsafe { &*fixture.account.cast::<crate::owner::Account>() };
+        let binding = account.binding().unwrap();
+        let (_producer, consumer) = crate::transport::mailbox::channel(binding.generation).unwrap();
+        let (entered, observed) = std::sync::mpsc::channel();
+        let driver = Arc::new(PeerDriver::attach(
+            Arc::clone(&binding.runtime),
+            Arc::new(crate::transport::driver::Control::default()),
+            consumer,
+            move |_| {
+                entered.send(()).unwrap();
+                assert!(!panics, "fixture driver failed to join successfully");
+                None
+            },
+        ));
+        observed.recv_timeout(Duration::from_secs(2)).unwrap();
+        binding
+            .drivers
+            .lock()
+            .unwrap()
+            .push(super::super::exchange::Member {
+                driver: Arc::clone(&driver),
+                witness: Default::default(),
+            });
+
+        // SAFETY: retirement owns the active account and closes its child tasks.
+        assert_eq!(
+            unsafe { fixture.api.account_stop.unwrap()(fixture.account) },
+            Status::Failed
+        );
+        let mut state = account.state.lock().unwrap();
+        let (retained, drivers) = state
+            .undrained
+            .take()
+            .expect("unconfirmed owner must be retained");
+        assert!(Arc::ptr_eq(&retained, &binding));
+        assert_eq!(drivers.len(), 1);
+        assert!(Arc::ptr_eq(&drivers[0].driver, &driver));
+        assert_eq!(driver.joined(), !panics);
+        assert!(!drivers[0].witness.cleaned.load(Ordering::Acquire));
+        // This test-created driver has neither native contexts nor a host callback.
+        // Its Tokio task has exited. Release the retained fixture before teardown.
+        state.drain = Some(Status::Ok);
+    }
+}
+
+#[test]
+fn destroy_keeps_the_account_when_its_first_stop_fails() {
+    let fixture = DirectPeer::registered(false, None, false);
+    // SAFETY: the fixture owns this account and its runtime.
+    let account = unsafe { &*fixture.account.cast::<crate::owner::Account>() };
+    let retained = Arc::downgrade(&account.state);
+    {
+        let state = account.state.lock().unwrap();
+        assert!(state.drain.is_none() && state.undrained.is_none() && state.lease.is_none());
+        state.active.as_ref().unwrap().bridge.abort();
+    }
+    // SAFETY: destroy must retain the live handle if the first stop fails.
+    unsafe { fixture.api.account_destroy.unwrap()(fixture.account) };
+    assert_eq!(retained.strong_count(), 1);
+    let mut state = account.state.lock().unwrap();
+    let (_, drivers) = state
+        .undrained
+        .take()
+        .expect("failed bridge must retain its owner");
+    assert!(drivers.is_empty());
+    assert_eq!(state.drain, Some(Status::Failed));
+    // The aborted fixture bridge was already joined and owned no peers.
+    state.drain = Some(Status::Ok);
+}
+
+#[test]
+fn a_poisoned_account_snapshot_cannot_commit_prepared_settings() {
+    let runtime = Arc::new(
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap(),
+    );
+    let left = Box::new(crate::owner::Account::new(Arc::clone(&runtime), None, None));
+    let right = Box::new(crate::owner::Account::new(runtime, None, None));
+    let mut owners = [left.as_ref(), right.as_ref()];
+    owners.sort_by_key(|account| ptr::from_ref(*account).addr());
+    let [first, second] = owners;
+    for first_is_prepared in [false, true] {
+        let ordered = [first, second].map(|account| ptr::from_ref(account).addr());
+        let [target, prepared] = if first_is_prepared {
+            [ordered[1], ordered[0]]
+        } else {
+            ordered
+        };
+        std::thread::scope(|scope| {
+            let held = second.operation.lock().unwrap();
+            let worker = scope.spawn(move || {
+                // SAFETY: both fixture accounts remain live through this thread's join.
+                unsafe {
+                    crate::owner::account_apply_prepared(
+                        target as *mut ffi::Account,
+                        prepared as *mut ffi::Account,
+                    )
+                }
+            });
+            assert!(proxy_login::wait(|| first
+                .state
+                .lock()
+                .unwrap()
+                .legacy_busy));
+            assert!(
+                catch_unwind(AssertUnwindSafe(|| {
+                    let _state = first.state.lock().unwrap();
+                    panic!("fixture snapshot owner panicked");
+                }))
+                .is_err()
+            );
+            drop(held);
+            assert_eq!(worker.join().unwrap(), Status::Failed);
+        });
+        assert!(first.state.is_poisoned());
+        first.state.clear_poison();
+        assert!(!first.state.lock().unwrap().legacy_busy);
+        assert!(!second.state.lock().unwrap().legacy_busy);
+    }
+}
+
+#[test]
+fn peer_timing_does_not_acknowledge_stale_or_unconfirmed_work() {
+    use super::super::exchange::Epoch;
+
+    struct Probe {
+        qso: *mut ffi::Qso,
+        result: std::sync::mpsc::Sender<([Option<bool>; 6], bool)>,
+    }
+    unsafe extern "C" fn inspect(context: *mut c_void) -> i32 {
+        // SAFETY: the fixture retains this probe and QSO until its serial owner joins.
+        let probe = unsafe { &*context.cast::<Probe>() };
+        let peer = unsafe { &*probe.qso.cast::<Peer>() };
+        // SAFETY: serial_turn releases its borrow before this synchronous callback.
+        let serial = unsafe { (*peer.serial.get()).as_mut() }.unwrap();
+        let initial = serial.settings.timing.unwrap();
+        let epoch = |timing| {
+            let mut settings = (*serial.settings).clone();
+            settings.timing = Some(timing);
+            Arc::new(Epoch {
+                settings: Arc::new(settings),
+            })
+        };
+        let poisoned = epoch(initial);
+        let displaced = epoch(initial);
+        let stopped = epoch(initial);
+        // The timing client rejects this internally constructed out-of-order tuple.
+        let refused = epoch(ffi::JitterTimingMs {
+            initial_ms: initial.minimum_ms - 1,
+            ..initial
+        });
+        let same_after_failure = epoch(initial);
+        let changed = ffi::JitterTimingMs {
+            initial_ms: 60,
+            ..initial
+        };
+        let recovered = epoch(changed);
+        let apply = |serial: &mut Serial, epoch: &Arc<Epoch>| {
+            peer.binding.epoch.store(Some(Arc::clone(epoch)));
+            serial.apply_timing_epoch(peer, epoch);
+            peer.witness.observed_for_test(epoch)
+        };
+        let failed_write = catch_unwind(AssertUnwindSafe(|| {
+            let _write = peer.binding.timing_gate.write().unwrap();
+            panic!("fixture timing gate writer failed");
+        }));
+        let poison_ack = apply(serial, &poisoned);
+        peer.binding.timing_gate.clear_poison();
+
+        serial.apply_timing_epoch(peer, &displaced);
+        let displaced_ack = peer.witness.observed_for_test(&displaced);
+        peer.binding.live.store(false, Ordering::Release);
+        let stopped_ack = apply(serial, &stopped);
+        peer.binding.live.store(true, Ordering::Release);
+        let refused_ack = apply(serial, &refused);
+        let retained = serial.timing_uncertain && serial.settings.timing == Some(initial);
+        let same_ack = apply(serial, &same_after_failure);
+        let recovered_ack = apply(serial, &recovered);
+        let confirmed = failed_write.is_err()
+            && retained
+            && !serial.timing_uncertain
+            && serial.settings.timing == Some(changed);
+        peer.binding.epoch.store(None);
+        let _ = probe.result.send((
+            [
+                poison_ack,
+                displaced_ack,
+                stopped_ack,
+                refused_ack,
+                same_ack,
+                recovered_ack,
+            ],
+            confirmed,
+        ));
+        -1
+    }
+
+    let (result, observed) = std::sync::mpsc::channel();
+    let mut probe = Probe {
+        qso: ptr::null_mut(),
+        result,
+    };
+    let initial = ffi::JitterTimingMs {
+        minimum_ms: 20,
+        initial_ms: 40,
+        maximum_ms: 100,
+    };
+    let mut fixture = DirectPeer::open_with_timing(false, Some(initial));
+    probe.qso = fixture.qso;
+    // SAFETY: the fixture's destructor joins before the probe can be released.
+    assert_eq!(
+        unsafe {
+            fixture.api.peer_attach.unwrap()(
+                fixture.context,
+                fixture.qso,
+                Some(inspect),
+                ptr::from_mut(&mut probe).cast(),
+                &mut fixture.registration,
+            )
+        },
+        Status::Ok
+    );
+    let (acks, confirmed) = observed.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert_eq!(
+        acks,
+        [
+            Some(false),
+            None,
+            None,
+            Some(false),
+            Some(false),
+            Some(true)
+        ]
+    );
+    assert!(confirmed);
 }

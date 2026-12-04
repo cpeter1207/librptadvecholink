@@ -24,7 +24,7 @@ use std::{
     io,
     net::SocketAddr,
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use tokio::{
@@ -87,6 +87,10 @@ pub enum PeerTransport {
 /// bodies, payload bytes or admission authority are exported.
 #[derive(Clone, Copy, Debug)]
 pub struct Observation {
+    #[cfg(test)]
+    pub(crate) aprs_due: Option<Instant>,
+    #[cfg(test)]
+    pub(crate) route_policy_updates: usize,
     /// Registration/refresh state, independent of existing QSO liveness.
     pub directory: super::directory::Observation,
     /// Last complete directory publication remains within its allowed age.
@@ -169,10 +173,22 @@ struct PendingDial {
 }
 
 enum Command {
+    #[cfg(test)]
+    DirectTerminalObservation,
+    #[cfg(test)]
+    HoldTerminalWriter(
+        std::sync::mpsc::Sender<()>,
+        std::sync::mpsc::Receiver<()>,
+        oneshot::Sender<Result<(), NetworkError>>,
+    ),
     Dial(u32, DialReply),
     Accept(u64, DialReply),
     Remove(u32, u64),
     Observe(oneshot::Sender<Result<Observation, NetworkError>>),
+    Rebase(
+        Arc<PreparedSettings>,
+        oneshot::Sender<Result<(), NetworkError>>,
+    ),
     Reconfigure(
         Arc<PreparedSettings>,
         oneshot::Sender<Result<(), NetworkError>>,
@@ -194,6 +210,8 @@ pub struct NetworkControl {
     directory: DirectoryView,
     commands: mpsc::Sender<Command>,
     stopping: watch::Sender<bool>,
+    /// A direct owner's terminal selection is ordered against receipt publication.
+    pub(crate) terminal: Arc<TerminalFence>,
 }
 
 impl AccountNetwork {
@@ -276,6 +294,7 @@ impl AccountNetwork {
         let (commands, receiver) = mpsc::channel(capacity);
         let (events, output) = mpsc::channel(capacity);
         let (stopping, stop) = watch::channel(false);
+        let terminal = Arc::new(TerminalFence::default());
         let retired = Arc::new(Notify::new());
         let direct = match &transport {
             Transport::Direct(sockets) => Some(Arc::clone(sockets)),
@@ -293,6 +312,7 @@ impl AccountNetwork {
             view: view.clone(),
             peers: BTreeMap::new(),
             pending_dials: BTreeMap::new(),
+            lifetime: NetworkLifetime(Arc::clone(&terminal)),
             commands: receiver,
             events,
             stop,
@@ -308,6 +328,7 @@ impl AccountNetwork {
                     directory: view,
                     commands,
                     stopping,
+                    terminal,
                 },
                 task: Some(task),
                 direct,
@@ -364,6 +385,15 @@ impl NetworkControl {
         &self,
         command: impl FnOnce(oneshot::Sender<Result<T, NetworkError>>) -> Command,
     ) -> Result<T, NetworkError> {
+        self.dispatch(command)?
+            .await
+            .map_err(|_| NetworkError::Stopped)?
+    }
+
+    fn dispatch<T>(
+        &self,
+        command: impl FnOnce(oneshot::Sender<Result<T, NetworkError>>) -> Command,
+    ) -> Result<oneshot::Receiver<Result<T, NetworkError>>, NetworkError> {
         if *self.stopping.borrow() {
             return Err(NetworkError::Stopped);
         }
@@ -374,7 +404,7 @@ impl NetworkControl {
                 mpsc::error::TrySendError::Full(_) => NetworkError::Full,
                 mpsc::error::TrySendError::Closed(_) => NetworkError::Stopped,
             })?;
-        receiver.await.map_err(|_| NetworkError::Stopped)?
+        Ok(receiver)
     }
 
     /// Request an outbound route through the fresh directory; never block an executor thread.
@@ -382,12 +412,30 @@ impl NetworkControl {
         self.request(|reply| Command::Dial(node, reply)).await
     }
 
+    /// The outer result identifies rejection before dispatch. A dropped reply after
+    /// admission leaves the settings on the actual network owner unconfirmed.
+    pub(crate) fn begin_reconfigure(
+        &self,
+        settings: Arc<PreparedSettings>,
+    ) -> Result<oneshot::Receiver<Result<(), NetworkError>>, NetworkError> {
+        self.dispatch(|reply| Command::Reconfigure(settings, reply))
+    }
+
+    /// Replace only the backing of an equivalent policy on the actual network owner.
+    pub(crate) fn begin_rebase(
+        &self,
+        settings: Arc<PreparedSettings>,
+    ) -> Result<oneshot::Receiver<Result<(), NetworkError>>, NetworkError> {
+        self.dispatch(|reply| Command::Rebase(settings, reply))
+    }
+
     /// Commit nonexclusive settings on this same bounded account owner. Existing
     /// routes, directory jobs and talker state survive; identity/socket changes
     /// require the outer account's quiescent handoff instead.
     pub async fn reconfigure(&self, settings: Arc<PreparedSettings>) -> Result<(), NetworkError> {
-        self.request(|reply| Command::Reconfigure(settings, reply))
+        self.begin_reconfigure(settings)?
             .await
+            .map_err(|_| NetworkError::Stopped)?
     }
 
     /// Read-only current directory for final provider-bound host admission.
@@ -446,7 +494,36 @@ async fn open_proxy(settings: Arc<PreparedSettings>) -> Result<ProxySession, Pro
     .unwrap_or(Err(ProxyError::Timeout))
 }
 
+/// A generation has one terminal transition and at most one pending exchange worker.
+#[derive(Default)]
+pub(crate) struct TerminalFence {
+    pub(crate) ended: Mutex<bool>,
+    pub(crate) changed: Notify,
+}
+
+// Only the network owner publishes the transition, including when its task is aborted.
+struct NetworkLifetime(Arc<TerminalFence>);
+
+impl NetworkLifetime {
+    fn end(&self) {
+        *self
+            .0
+            .ended
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        // A stored permit covers loss before the accepted worker starts waiting.
+        self.0.changed.notify_one();
+    }
+}
+
+impl Drop for NetworkLifetime {
+    fn drop(&mut self) {
+        self.end();
+    }
+}
+
 struct Owner {
+    lifetime: NetworkLifetime,
     aprs_due: Option<Instant>,
     aprs_work: Option<AprsWork>,
     settings: Arc<PreparedSettings>,
@@ -484,6 +561,10 @@ impl Owner {
             Transport::Proxy(session) => Some(session.output().observe()),
         };
         Observation {
+            #[cfg(test)]
+            aprs_due: self.aprs_due,
+            #[cfg(test)]
+            route_policy_updates: self.coordinator.router().policy_updates,
             directory: self.directory.observe(now),
             fresh: self.snapshot.require_fresh(now).is_ok(),
             snapshot_age_ms: self.snapshot.age_ms(now),
@@ -542,10 +623,18 @@ impl Owner {
             .into_iter()
             .flatten()
             .min();
+            // Socket and command reads cooperate with the executor. An explicit yield after
+            // publishing an event can leave this owner waiting on the blocked callback thread.
             tokio::select! {
                 _ = self.stop.changed() => break,
                 _ = self.retired.notified() => self.reap_retired(),
                 command = self.commands.recv() => match command {
+                    #[cfg(test)]
+                    Some(Command::DirectTerminalObservation) => {
+                        assert!(matches!(self.transport, Transport::Direct(_)));
+                        terminal = Some(NetworkEvent::TransportLost(io::ErrorKind::Other));
+                        break;
+                    }
                     Some(command) => self.command(command),
                     None => break,
                 },
@@ -602,8 +691,11 @@ impl Owner {
                     None => std::future::pending().await,
                 }} => self.retry_dials(Instant::now()),
             }
-            // A permanently ready socket/command queue cannot monopolize the executor.
-            tokio::task::yield_now().await;
+        }
+        // Linearize direct termination before returning the diagnostic event. The
+        // bridge can be blocked indefinitely in an unrelated synchronous callback.
+        if sockets.is_some() {
+            self.lifetime.end();
         }
         terminal
     }
@@ -792,6 +884,21 @@ impl Owner {
             }
         }
         let (connection, reply) = match command {
+            #[cfg(test)]
+            Command::DirectTerminalObservation => unreachable!("handled on connected direct owner"),
+            #[cfg(test)]
+            Command::HoldTerminalWriter(entered, release, done) => {
+                let released = tokio::task::block_in_place(|| {
+                    let _writer = self.lifetime.0.ended.lock().unwrap();
+                    entered.send(()).is_ok() && release.recv_timeout(Duration::from_secs(2)).is_ok()
+                });
+                let _ = done.send(if released {
+                    Ok(())
+                } else {
+                    Err(NetworkError::Stopped)
+                });
+                return;
+            }
             Command::Dial(node, reply) => {
                 let now = Instant::now();
                 let result = if self.pending_dials.contains_key(&node) {
@@ -829,6 +936,18 @@ impl Owner {
                 if let Some(peer) = self.peers.remove(&(node, generation)) {
                     peer.stop();
                 }
+                return;
+            }
+            Command::Rebase(settings, reply) => {
+                let result = if self.settings.requires_handoff(&settings)
+                    || !self.settings.same_network_policy(&settings)
+                {
+                    Err(NetworkError::Invalid)
+                } else {
+                    self.settings = settings;
+                    Ok(())
+                };
+                let _ = reply.send(result);
                 return;
             }
             Command::Reconfigure(settings, reply) => {
@@ -933,9 +1052,11 @@ impl Owner {
         };
         Box::pin(async move {
             let result = tokio::time::timeout(job.timeout, async {
-                let request = settings
-                    .directory_login()
-                    .request(&job.operation, hour, day)?;
+                let request = zeroize::Zeroizing::new(settings.directory_login().request(
+                    &job.operation,
+                    hour,
+                    day,
+                )?);
                 // Resolve the protocol's IPv4 endpoint once; the selected
                 // transport cannot subsequently receive an IPv6 candidate.
                 let address = match job.server.parse::<SocketAddr>() {
@@ -982,6 +1103,30 @@ fn directory_policy(settings: &PreparedSettings) -> DirectoryPolicy {
 
 #[cfg(test)]
 pub(crate) mod test_support {
+    pub(crate) fn hold_terminal_writer(
+        control: &super::NetworkControl,
+        entered: std::sync::mpsc::Sender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+    ) -> super::oneshot::Receiver<Result<(), super::NetworkError>> {
+        control
+            .dispatch(|done| super::Command::HoldTerminalWriter(entered, release, done))
+            .unwrap()
+    }
+
+    /// Supply a synthetic terminal observation on the isolated test owner's command channel.
+    pub(crate) fn observe_direct_terminal(control: &super::NetworkControl) {
+        assert!(
+            control
+                .commands
+                .try_send(super::Command::DirectTerminalObservation)
+                .is_ok()
+        );
+    }
+
+    pub(crate) fn owner_commands_closed(control: &super::NetworkControl) -> bool {
+        control.commands.is_closed()
+    }
+
     /// Cancel only a fixture's actual owner task to exercise join-failure cleanup.
     pub(crate) fn abort_owner(network: &super::AccountNetwork) {
         network.task.as_ref().unwrap().abort();

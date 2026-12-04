@@ -234,7 +234,7 @@ dependencies = [
 
 [[package]]
 name = "librptadvecholink"
-version = "0.1.0-alpha2"
+version = "0.1.0-alpha3"
 dependencies = [
  "arc-swap",
  "bytes",
@@ -251,6 +251,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "webrtc-util",
+ "zeroize",
 ]
 
 [[package]]
@@ -500,8 +501,8 @@ dependencies = [
 
 [[package]]
 name = "rptadv-jitter-client"
-version = "0.1.0-alpha17"
-source = "git+https://github.com/cpeter1207/rpt_advanced?rev=a151c00450937c5316607c80cd37bbedb12fc5e0#a151c00450937c5316607c80cd37bbedb12fc5e0"
+version = "0.1.0-alpha24"
+source = "git+https://github.com/cpeter1207/rpt_advanced?rev=24a050878a4794138e0ecad346a63e7eca3d4292#24a050878a4794138e0ecad346a63e7eca3d4292"
 
 [[package]]
 name = "rptadv-peer-support"
@@ -797,6 +798,12 @@ dependencies = [
  "quote",
  "syn 2.0.119",
 ]
+
+[[package]]
+name = "zeroize"
+version = "1.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e13c156562582aa81c60cb29407084cdb54c4164760106ab78e6c5b0858cf64e"
 
 [[package]]
 name = "zlib-rs"

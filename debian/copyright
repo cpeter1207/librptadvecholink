@@ -4,7 +4,7 @@ Source: https://github.com/cpeter1207/librptadvecholink
 
 Files: *
 Copyright: 2026 Chris Peterson and contributors
-License: GPL-2
+License: GPL-2.0-or-later
  See /usr/share/common-licenses/GPL-2 and the source COPYING file.
 Comment:
  The linked arc-swap 1.9.3 component is used under its MIT license:

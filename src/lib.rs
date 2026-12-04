@@ -5,6 +5,9 @@
 #[cfg(test)]
 extern crate self as rptadv_echolink;
 #[cfg(test)]
+#[path = "../tests/unit/credential_owner.rs"]
+mod credential_owner;
+#[cfg(test)]
 #[path = "../tests/support/settings.rs"]
 mod settings_fixture;
 
@@ -74,6 +77,8 @@ static DESCRIPTOR: Descriptor = Descriptor {
     },
     peer_retire_egress: Some(owner::peer_retire_egress),
     peer_egress_observer: Some(owner::peer_egress_observer),
+    account_set_prepared_jitter: Some(owner::account_set_prepared_jitter),
+    account_exchange_prepared: Some(owner::account_exchange_prepared),
 };
 
 /// Borrow the immutable ABI-1 table while the shared library remains loaded.

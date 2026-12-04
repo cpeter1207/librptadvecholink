@@ -14,6 +14,8 @@ pub(crate) struct Resources {
     catalog: CodecCatalog,
     _jitter: Library,
     jitter_descriptor: *const c_void,
+    #[cfg(test)]
+    _legacy_jitter: Option<Box<rptadv_jitter_client::abi::Descriptor>>,
 }
 // SAFETY: immutable library/catalog descriptors may be read concurrently.
 // Mutable codec/jitter instances are separately constructed per exclusive owner;
@@ -30,6 +32,17 @@ impl Resources {
     /// Descriptor code stays loaded through every derived peer jitter instance.
     pub(crate) fn jitter_descriptor(&self) -> *const c_void {
         self.jitter_descriptor
+    }
+    #[cfg(test)]
+    pub(crate) fn keep_legacy_jitter_prefix(&mut self) {
+        use rptadv_jitter_client::abi::Descriptor;
+
+        // The retained DSO passed validation of this full released prefix at loading.
+        let mut prefix =
+            Box::new(unsafe { self.jitter_descriptor.cast::<Descriptor>().read_unaligned() });
+        prefix.struct_size = std::mem::size_of::<Descriptor>() as u32;
+        self.jitter_descriptor = std::ptr::from_ref(prefix.as_ref()).cast();
+        self._legacy_jitter = Some(prefix);
     }
     /// Caller spans remain readable for the call; own library handles before publication.
     pub(crate) unsafe fn load(config: &RuntimeConfig) -> Result<Option<Self>, Status> {
@@ -74,6 +87,8 @@ impl Resources {
             catalog,
             _jitter: library,
             jitter_descriptor: descriptor,
+            #[cfg(test)]
+            _legacy_jitter: None,
         }))
     }
 }

@@ -34,6 +34,23 @@ impl DirectSockets {
         Ok(Self { audio, control })
     }
 
+    #[cfg(test)]
+    pub(crate) async fn bind_test_pair() -> Self {
+        let loopback = std::net::Ipv4Addr::LOCALHOST;
+        for _ in 0..32 {
+            let audio = UdpSocket::bind((loopback, 0)).await.unwrap();
+            let Some(port) = audio.local_addr().unwrap().port().checked_add(1) else {
+                continue;
+            };
+            match UdpSocket::bind((loopback, port)).await {
+                Ok(control) => return Self { audio, control },
+                Err(error) if error.kind() == io::ErrorKind::AddrInUse => continue,
+                Err(error) => panic!("bind adjacent control port: {error}"),
+            }
+        }
+        panic!("could not reserve adjacent loopback UDP ports")
+    }
+
     fn socket(&self, class: Channel) -> &UdpSocket {
         match class {
             Channel::Audio => &self.audio,

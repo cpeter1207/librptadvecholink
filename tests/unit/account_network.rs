@@ -123,6 +123,7 @@ impl Harness {
         let (commands, input) = mpsc::channel(4);
         let (events, output) = mpsc::channel(4);
         let (stopping, stop) = watch::channel(false);
+        let terminal = Arc::new(TerminalFence::default());
         let sockets = Arc::new(
             DirectSockets::bind(
                 "127.0.0.1:0".parse().unwrap(),
@@ -134,6 +135,7 @@ impl Harness {
         let directory = super::super::directory::tests::at_token(0);
         Self {
             owner: Owner {
+                lifetime: NetworkLifetime(Arc::clone(&terminal)),
                 aprs_due: aprs::first_due(&settings),
                 aprs_work: None,
                 settings,
@@ -165,6 +167,7 @@ impl Harness {
                 directory: view,
                 commands,
                 stopping,
+                terminal,
             },
             events: output,
         }
@@ -178,6 +181,18 @@ impl Harness {
             .await
             .expect("an admitted command");
         self.owner.command(command);
+    }
+
+    /// Consume an admitted command without returning a network receipt.
+    pub(crate) async fn lose_reply(&mut self, before_drop: impl FnOnce()) {
+        let command = self
+            .owner
+            .commands
+            .recv()
+            .await
+            .expect("an admitted command");
+        before_drop();
+        drop(command);
     }
 
     /// Generate a genuine pending token by parsing and routing its SDES.
@@ -476,6 +491,7 @@ async fn finite_directory_tokens_and_closed_commands_quiesce_without_network_wor
         let (events, mut output) = mpsc::channel(1);
         let (stopping, stop) = watch::channel(false);
         let owner = Owner {
+            lifetime: NetworkLifetime(Arc::default()),
             aprs_due: aprs::first_due(&settings),
             aprs_work: None,
             settings,
@@ -518,4 +534,124 @@ async fn finite_directory_tokens_and_closed_commands_quiesce_without_network_wor
             );
         }
     }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn direct_directory_requests_wipe_on_cancel_and_completion_without_growth() {
+    use crate::credential_owner as probe;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let servers = [span(&address)];
+    let description = "x".repeat(2048);
+    let mut config = settings("K1ABC-R", &description, &servers, &[]);
+    config.station.name = span(""); // directory_login selects the long public location
+    let input = secrets("synthetic-direct-owner");
+    let copied = Arc::new(unsafe { PreparedSettings::copy(&config, &input) }.unwrap());
+    let harness = Harness::new(Arc::clone(&copied)).await;
+    let mut results = Vec::new();
+    for (operation, cancel) in [(Operation::Register, true), (Operation::Logout, false)] {
+        probe::start(copied.directory_login().password.as_bytes());
+        let mut work = harness.owner.directory_work(DirectoryJob {
+            id: 1,
+            operation,
+            server: address.clone(),
+            timeout: Duration::from_secs(5),
+        });
+        // Cross the real TCP write and hold the peer's two-byte reply pending.
+        let (mut stream, prefix) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::select! {
+                _ = &mut work => panic!("directory work completed before reply"),
+                accepted = async {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let prefix = stream.read_u8().await.unwrap();
+                    (stream, prefix)
+                } => accepted,
+            }
+        })
+        .await
+        .unwrap();
+        let pending = probe::receipt();
+        let valid_completion = if cancel {
+            true
+        } else {
+            stream.write_all(b"OK").await.unwrap();
+            matches!((&mut work).await, (1, Ok(reply)) if reply == b"OK")
+        };
+        drop(work); // pending Register is cancelled; completed Logout has already released it
+        drop(stream);
+        let outcome = probe::finish();
+        results.push((
+            prefix == b'l' && pending.sealed == 1 && pending.dropped == 0 && valid_completion,
+            outcome,
+        ));
+    }
+    drop(harness);
+    drop(copied);
+    drop(listener);
+    eprintln!("DIRECT_REQUEST_RELEASE {results:?}");
+    assert!(
+        results
+            .iter()
+            .all(|(live, r)| *live && probe::clean(*r, true)),
+        "DIRECT_REQUEST_RELEASE expected no growth after password insertion and zero at release"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn rebase_refuses_network_edits_and_adopts_equivalent_media_settings() {
+    use crate::ffi::StringList;
+    let servers = [span("127.0.0.1:1")];
+    let other_servers = [span("127.0.0.1:2")];
+    let patterns = [span("K*")];
+    let list = |items: &[crate::ffi::ByteSpan]| StringList {
+        items: items.as_ptr(),
+        count: items.len(),
+    };
+    let base = settings("K1ABC-R", "Loopback", &servers, &[]);
+    let keys = secrets("fixture-password");
+    let prepare = |record: &crate::ffi::AccountConfig| {
+        Arc::new(unsafe { PreparedSettings::copy(record, &keys) }.unwrap())
+    };
+    let original = prepare(&base);
+    let mut harness = Harness::new(original.clone()).await;
+    for field in [
+        "identity",
+        "capacity",
+        "location",
+        "description",
+        "email",
+        "APRS",
+        "directory",
+        "allow",
+        "deny",
+    ] {
+        let mut update = settings("K1ABC-R", "Loopback", &servers, &[]);
+        match field {
+            "identity" => update.local_node = span("524951"),
+            "capacity" => update.policy.max_stations += 1,
+            "location" => update.station.latitude = 46.0,
+            "description" => update.station.name = span("Other local site"),
+            "email" => update.station.email = span("new@example.invalid"),
+            "APRS" => update.aprs_server = span("127.0.0.1:5199"),
+            "directory" => update.transport.directory_servers = list(&other_servers),
+            "allow" => update.policy.allow = list(&patterns),
+            "deny" => update.policy.deny = list(&patterns),
+            _ => unreachable!(),
+        }
+        let reply = harness.control.begin_rebase(prepare(&update)).unwrap();
+        harness.service().await;
+        assert_eq!(reply.await.unwrap(), Err(NetworkError::Invalid), "{field}");
+        assert!(Arc::ptr_eq(&original, &harness.owner.settings));
+    }
+    let mut update = settings("K1ABC-R", "Loopback", &servers, &[]);
+    update.policy.receive_gain_db = -6.0;
+    let media_only = prepare(&update);
+    let reply = harness.control.begin_rebase(media_only.clone()).unwrap();
+    harness.service().await;
+    assert_eq!(reply.await.unwrap(), Ok(()));
+    assert!(Arc::ptr_eq(&media_only, &harness.owner.settings));
 }
