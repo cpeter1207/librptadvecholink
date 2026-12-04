@@ -1,3 +1,11 @@
+librptadvecholink (0.1.0~alpha3-1) unstable; urgency=medium
+
+  * Retain network ownership during controller-driven live timing changes.
+  * Protect hot encoded audio and cover managed-timing cleanup and failure paths.
+  * License first-party code under GPL-2.0-or-later and publish image release metadata.
+
+ -- Codex <codex@localhost>  Fri, 04 Dec 2026 08:21:00 -0600
+
 librptadvecholink (0.1.0~alpha2-1) unstable; urgency=medium
 
   * Add optional per-QSO native encoder and queued-voice retirement receipts.

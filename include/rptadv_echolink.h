@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0-only */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /** @file
  * @brief Sized EchoLink provider lifecycle and serial-owner ABI.
  * All operations run off audio. Caller buffers are borrowed only during the call.

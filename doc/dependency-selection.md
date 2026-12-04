@@ -2,7 +2,7 @@
 
 The provider uses released `rtp`/`rtcp` 0.12.0 and
 `webrtc-util` 0.10.0 with its `marshal` feature. Select their MIT license option
-for this GPL-2.0-only project. These are implementation crates inside the owned
+for this GPL-2.0-or-later project. These are implementation crates inside the owned
 provider, not a public ABI or the full WebRTC stack.
 
 Observed on Rust 1.85.0:

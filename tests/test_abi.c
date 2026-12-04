@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0-only */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /** @file @brief Installed descriptor lifecycle and layout smoke check. */
 #include "rptadv_echolink.h"
 #include <assert.h>
