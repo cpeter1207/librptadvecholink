@@ -16,10 +16,10 @@ use settings_fixture::{secrets, settings, span};
 mod codec_fault;
 
 /// The same three directory transactions as account_settings' direct fixture.
-struct DirectPeer {
+pub(in crate::owner) struct DirectPeer {
     api: &'static ffi::Descriptor,
     context: *mut ffi::Context,
-    account: *mut ffi::Account,
+    pub(in crate::owner) account: *mut ffi::Account,
     qso: *mut ffi::Qso,
     registration: *mut ffi::Registration,
     directory: Option<std::thread::JoinHandle<()>>,
@@ -40,7 +40,11 @@ impl DirectPeer {
         );
         result
     }
-    fn registered(proxy: bool, timing: Option<ffi::JitterTimingMs>, two_nodes: bool) -> Self {
+    pub(in crate::owner) fn registered(
+        proxy: bool,
+        timing: Option<ffi::JitterTimingMs>,
+        two_nodes: bool,
+    ) -> Self {
         Self::registered_with_callback(proxy, timing, two_nodes, None, ptr::null_mut())
     }
     fn registered_with_callback(

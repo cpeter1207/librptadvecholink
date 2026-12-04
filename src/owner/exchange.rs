@@ -5,6 +5,10 @@ use crate::transport::driver::PeerDriver;
 use std::sync::atomic::AtomicU32;
 use tokio::sync::watch;
 
+#[cfg(test)]
+#[path = "../../tests/unit/owner_exchange.rs"]
+mod tests;
+
 const PENDING: u32 = 1;
 const EXCHANGED: u32 = 2;
 const RESTORED: u32 = 3;
