@@ -387,7 +387,13 @@ fn independent_upstream_speex_decoder_and_encoder_agree_on_four_frame_boundaries
     let mut decoder = catalog.decoder(ProfileId::Speex, 0, 640, 252).unwrap();
     let mut pcm = [0.0; 640];
     decoder.decode(packet.payload, &mut pcm).unwrap();
-    assert_eq!(pcm.as_slice(), reference);
+    // The independent reference rounds to signed 16-bit; providers may retain float precision.
+    for (index, (&sample, &expected)) in pcm.iter().zip(&reference).enumerate() {
+        assert!(
+            (sample - expected).abs() <= 0.5 / 32768.0,
+            "decoded sample {index}: {sample} differs from reference {expected} by more than half a signed 16-bit step"
+        );
+    }
     assert!(!run("decode", &packet.payload[..1]).status.success());
     // Peer-side fixture uses EchoLib's documented NB quality/complexity settings,
     // independently of the project's codec provider and packet serializer.
