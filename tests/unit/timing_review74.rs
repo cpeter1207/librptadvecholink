@@ -779,3 +779,55 @@ fn busy_account_owners_can_retry_the_same_exchange_ticket() {
     finalize(&f, next);
     finish(f);
 }
+
+#[test]
+fn completed_timing_exchange_waits_for_target_lifecycle_before_releasing_candidate() {
+    let f = DirectPeer::registered(false, Some(tuple(40)), false);
+    let owner = target(&f);
+    let next = candidate(&f, 60, 240_000, "", "");
+    let id = 23;
+    expect_receipt(&f, next, id, Status::Ok, 2);
+    let settled = poll(&f, next, id);
+
+    {
+        // A legacy caller still holds the active account lease while cleanup is requested.
+        let _target_operation = owner.legacy().unwrap();
+        // SAFETY: The fixture owns the candidate and its context through cleanup.
+        let status = unsafe { f.api.account_stop.unwrap()(next) };
+        assert_eq!(status, Status::Full);
+        assert_eq!(poll(&f, next, id), settled);
+    }
+
+    finalize(&f, next);
+    let binding = owner.binding().unwrap();
+    assert_eq!(binding.current.load().timing.unwrap().initial_ms, 60);
+    finish(f);
+}
+
+#[test]
+fn account_destroy_keeps_the_owner_when_lifecycle_lock_is_poisoned() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let owner = Box::new(Account::new(Arc::new(runtime), None, None));
+    let lifetime = Arc::downgrade(&owner.state);
+    assert!(
+        catch_unwind(AssertUnwindSafe(|| {
+            let _operation = owner.operation.lock().unwrap();
+            panic!("fixture lifecycle operation failed");
+        }))
+        .is_err()
+    );
+    let account = Box::into_raw(owner);
+
+    // SAFETY: The first cleanup call receives the live account allocation.
+    unsafe { crate::account_destroy(account.cast()) };
+    assert_eq!(lifetime.strong_count(), 1);
+
+    // SAFETY: The lifetime witness confirms the account still owns its state.
+    unsafe {
+        (*account).operation.clear_poison();
+        crate::account_destroy(account.cast());
+    }
+    assert_eq!(lifetime.strong_count(), 0);
+}
