@@ -107,12 +107,20 @@ impl DirectPeer {
                 socket.write_all(response).unwrap();
             }
         });
-        let audio = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let port = audio.local_addr().unwrap().port();
-        let control = std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, port + 1)).unwrap();
         let servers = [span(&address)];
         let mut config = settings("K1ABC-R", "Loopback", &servers, &[]);
-        config.transport.audio_port = port;
+        let sockets = (!proxy).then(|| {
+            // SAFETY: the fixture owns the context returned by its descriptor.
+            let owner = unsafe { &*context.cast::<crate::Context>() };
+            let sockets = owner
+                .runtime
+                .block_on(crate::transport::direct::DirectSockets::bind_test_pair());
+            config.transport.audio_port = sockets
+                .local_addr(crate::wire::Channel::Audio)
+                .unwrap()
+                .port();
+            Arc::new(sockets)
+        });
         config.transport.kind = u32::from(proxy);
         config.transport.proxy_host = span("127.0.0.1");
         config.transport.proxy_port = proxy_port;
@@ -134,7 +142,17 @@ impl DirectPeer {
                 Status::Ok
             );
         }
-        drop((audio, control));
+        if let Some(sockets) = &sockets {
+            // Keep both real sockets occupied until activation acquires its own reference.
+            // SAFETY: the fixture owns the prepared account returned by its descriptor.
+            let owner = unsafe { &*account.cast::<crate::owner::Account>() };
+            owner
+                .state
+                .lock()
+                .unwrap()
+                .direct
+                .push(Arc::downgrade(sockets));
+        }
         let result = Self {
             api,
             context,
