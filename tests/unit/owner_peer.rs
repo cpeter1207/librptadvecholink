@@ -570,15 +570,20 @@ fn account_bridge_revalidates_accepted_work_before_publishing_a_qso() {
             );
             let (stopping, stop) = tokio::sync::watch::channel(false);
             if case == 4 {
-                let (input, output) = tokio::sync::mpsc::channel(1);
-                input
-                    .send(NetworkEvent::Directory {
-                        state: DirectoryState::Registering,
-                        fresh: true,
-                        failures: 0,
-                    })
-                    .await
-                    .unwrap();
+                let (input, output) = tokio::sync::mpsc::channel(2);
+                for (state, fresh, failures) in [
+                    (DirectoryState::Registering, true, 0),
+                    (DirectoryState::Retrying, false, 1),
+                ] {
+                    input
+                        .send(NetworkEvent::Directory {
+                            state,
+                            fresh,
+                            failures,
+                        })
+                        .await
+                        .unwrap();
+                }
                 drop(input);
                 crate::owner::bridge(binding, output, stop, callback).await;
             } else {
@@ -612,7 +617,7 @@ fn account_bridge_revalidates_accepted_work_before_publishing_a_qso() {
             *events.lock().unwrap(),
             match case {
                 1 => vec![(0, Status::Invalid)],
-                4 => vec![(0, Status::Pending)],
+                4 => vec![(0, Status::Pending), (0, Status::Failed)],
                 _ => Vec::new(),
             },
             "case {case} must not publish a stale or stopping QSO"

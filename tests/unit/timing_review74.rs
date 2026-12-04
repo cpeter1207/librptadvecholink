@@ -783,16 +783,30 @@ fn timing_exchange_rejects_handles_outside_their_activation_phase() {
     let exchange = f.api.account_exchange_prepared.unwrap();
     let invalid = (Status::Invalid, 0, 0, 0);
     let id = 25;
+    let disabled = ffi::AccountConfig::default();
+    let mut activated = ptr::null_mut();
 
     // SAFETY: The fixture owns both prepared handles and the writable receipt.
     unsafe {
         let mut receipt = ffi::ExchangeReceipt::default();
         assert_eq!(exchange(next, fresh, id, &mut receipt), Status::Invalid);
+        assert_eq!(
+            f.api.account_prepare.unwrap()(
+                f.context,
+                &disabled,
+                &secrets("fixture-password"),
+                &mut activated,
+            ),
+            Status::Ok
+        );
+        assert_eq!(activate(activated, None, ptr::null_mut()), Status::Ok);
         // The live fixture already owns the UDP pair copied into this candidate.
         assert_eq!(activate(next, None, ptr::null_mut()), Status::Failed);
         assert_eq!(stage(next, &tuple(60)), Status::Invalid);
     }
+    assert_eq!(poll(&f, activated, id), invalid);
     assert_eq!(poll(&f, next, id), invalid);
+    finalize(&f, activated);
     finalize(&f, next);
     expect_receipt(&f, fresh, id, Status::Ok, 2);
     finalize(&f, fresh);
@@ -925,6 +939,14 @@ fn busy_account_owners_can_retry_the_same_exchange_ticket() {
     assert!(binding.epoch.load().is_none());
     assert_eq!(unsafe { stage(next, &tuple(80)) }, Status::Ok);
     expect_receipt(&f, next, id, Status::Ok, 2);
+    let other = candidate(&f, 60, 240_000, "", "");
+    // SAFETY: The candidate remains reserved by the first exchange in this context.
+    let status = unsafe {
+        let mut receipt = ffi::ExchangeReceipt::default();
+        f.api.account_exchange_prepared.unwrap()(other, next, id, &mut receipt)
+    };
+    assert_eq!(status, Status::Full);
+    finalize(&f, other);
     finalize(&f, next);
     finish(f);
 }

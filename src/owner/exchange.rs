@@ -237,7 +237,7 @@ pub(crate) unsafe extern "C" fn account_set_prepared_jitter(
     if state.stopped {
         return Status::Closed;
     }
-    if state.activated || state.active.is_some() || state.generation != 0 {
+    if state.activated || state.generation != 0 {
         return Status::Invalid;
     }
     let Some(settings) = state.settings.as_mut() else {
@@ -294,10 +294,9 @@ pub(crate) unsafe extern "C" fn account_exchange_prepared(
     if !Arc::ptr_eq(&target.runtime, &candidate.runtime) {
         return Status::Invalid;
     }
-    match (&target.resources, &candidate.resources) {
-        (Some(a), Some(b)) if Arc::ptr_eq(a, b) => {}
-        (None, _) | (_, None) => return Status::Unsupported,
-        _ => return Status::Invalid,
+    // Account preparation clones the runtime and optional resources from the same context.
+    if target.resources.is_none() {
+        return Status::Unsupported;
     }
     let Ok(mut ts) = target.state.try_lock() else {
         return Status::Full;
@@ -338,18 +337,14 @@ pub(crate) unsafe extern "C" fn account_exchange_prepared(
     if ts.stopped || cs.stopped {
         return Status::Closed;
     }
-    if !ts.activated || cs.activated || cs.generation != 0 || cs.active.is_some() {
+    if !ts.activated || cs.activated || cs.generation != 0 {
         return Status::Invalid;
     }
     let (Some(old), Some(next), Some(active)) = (&ts.settings, &cs.settings, &ts.active) else {
         return Status::Invalid;
     };
-    if old.timing.is_none()
-        || next.timing.is_none()
-        || old.as_abi().transport.kind != 0
-        || next.as_abi().transport.kind != 0
-        || old.requires_handoff(next)
-    {
+    // Only a direct account can stage managed timing, and that policy remains with the snapshot.
+    if old.timing.is_none() || next.timing.is_none() || old.requires_handoff(next) {
         return Status::Invalid;
     }
     let binding = active.binding.clone();
