@@ -814,6 +814,40 @@ fn timing_exchange_rejects_handles_outside_their_activation_phase() {
 }
 
 #[test]
+fn legacy_jitter_descriptor_cannot_stage_managed_timing() {
+    let api = unsafe { &*crate::rptadv_echolink_descriptor_v1() };
+    let context = context::resource_context(api);
+    // SAFETY: The unpublished fixture context is exclusively owned by this test.
+    let resources = unsafe { &mut *context.cast::<crate::Context>() }
+        .resources
+        .as_mut()
+        .unwrap();
+    Arc::get_mut(resources).unwrap().keep_legacy_jitter_prefix();
+
+    let servers = [span("127.0.0.1:1")];
+    let config = settings("K1ABC-R", "Loopback", &servers, &[]);
+    let mut prepared = ptr::null_mut();
+    // SAFETY: Both handles and all sized inputs remain live through the calls.
+    unsafe {
+        assert_eq!(
+            api.account_prepare.unwrap()(
+                context,
+                &config,
+                &secrets("fixture-password"),
+                &mut prepared,
+            ),
+            Status::Ok
+        );
+        assert_eq!(
+            api.account_set_prepared_jitter.unwrap()(prepared, &tuple(60)),
+            Status::Unsupported
+        );
+        api.account_destroy.unwrap()(prepared);
+        api.context_destroy.unwrap()(context);
+    }
+}
+
+#[test]
 fn poisoned_terminal_fence_refuses_a_timing_exchange() {
     let f = DirectPeer::registered(false, Some(tuple(40)), false);
     let next = candidate(&f, 60, 240_000, "", "");
@@ -903,6 +937,53 @@ fn network_policy_disagreement_cannot_commit_new_timing() {
     expect_receipt(&f, next, id, Status::Closed, 5);
     finalize(&f, next);
     finish(f);
+}
+
+#[test]
+fn network_backpressure_and_lost_replies_do_not_commit_new_timing() {
+    use crate::account::network::{NetworkError, tests::Harness};
+
+    for drop_reply in [false, true] {
+        let f = DirectPeer::registered(false, Some(tuple(40)), false);
+        let next = candidate(&f, 60, 240_000, "", "");
+        let owner = target(&f);
+        let original = owner.binding().unwrap();
+        let settings = original.current.load_full();
+        let mut harness = owner.runtime.block_on(Harness::new(Arc::clone(&settings)));
+        let replacement =
+            binding_for_test(&original, harness.control.clone(), Arc::clone(&settings));
+        owner.state.lock().unwrap().active.as_mut().unwrap().binding = Arc::clone(&replacement);
+
+        let id = 29;
+        if drop_reply {
+            assert_eq!(poll(&f, next, id).0, Status::Pending);
+            owner.runtime.block_on(async {
+                tokio::time::timeout(Duration::from_secs(3), async {
+                    harness.lose_reply().await;
+                    harness.service().await;
+                })
+                .await
+                .expect("restore only after accounting for the lost forward reply");
+            });
+            expect_receipt(&f, next, id, Status::Failed, 3);
+        } else {
+            let mut queued = Vec::new();
+            loop {
+                match harness.control.begin_rebase(Arc::clone(&settings)) {
+                    Ok(reply) => queued.push(reply),
+                    Err(NetworkError::Full) => break,
+                    Err(error) => panic!("reserve test network command credit: {error:?}"),
+                }
+            }
+            expect_receipt(&f, next, id, Status::Failed, 3);
+            assert!(!queued.is_empty());
+        }
+        assert!(Arc::ptr_eq(&replacement.current.load_full(), &settings));
+        assert!(replacement.epoch.load().is_none());
+        finalize(&f, next);
+        owner.state.lock().unwrap().active.as_mut().unwrap().binding = original;
+        finish(f);
+    }
 }
 
 #[test]

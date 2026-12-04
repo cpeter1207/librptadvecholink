@@ -183,6 +183,17 @@ impl Harness {
         self.owner.command(command);
     }
 
+    /// Consume an admitted command without returning a network receipt.
+    pub(crate) async fn lose_reply(&mut self) {
+        drop(
+            self.owner
+                .commands
+                .recv()
+                .await
+                .expect("an admitted command"),
+        );
+    }
+
     /// Generate a genuine pending token by parsing and routing its SDES.
     pub(crate) fn pending(&mut self) {
         let mut packet = [0; 512];
