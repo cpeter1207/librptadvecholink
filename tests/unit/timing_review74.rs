@@ -743,6 +743,33 @@ fn live_exchange_rejects_unprepared_and_handoff_candidates_without_spending_the_
 }
 
 #[test]
+fn detached_timing_cannot_convert_an_active_legacy_account() {
+    let f = DirectPeer::registered(false, None, false);
+    let next = candidate(&f, 60, 240_000, "", "");
+    let stage = f.api.account_set_prepared_jitter.unwrap();
+    let exchange = f.api.account_exchange_prepared.unwrap();
+
+    // SAFETY: The fixture holds both account allocations and the receipt is live.
+    unsafe {
+        let mut receipt = ffi::ExchangeReceipt::default();
+        assert_eq!(exchange(f.account, next, 0, &mut receipt), Status::Invalid);
+        assert_eq!(
+            exchange(f.account, f.account, 1, &mut receipt),
+            Status::Invalid
+        );
+        assert_eq!(stage(next, ptr::null()), Status::Invalid);
+        assert_eq!(stage(ptr::null_mut(), &tuple(60)), Status::Invalid);
+    }
+    assert_eq!(poll(&f, next, u64::MAX), (Status::Invalid, 0, 0, 0));
+    assert_eq!(poll(&f, next, 1), (Status::Invalid, 0, 0, 0));
+    let binding = target(&f).binding().unwrap();
+    assert!(binding.current.load().timing.is_none());
+    assert!(binding.epoch.load().is_none());
+    finalize(&f, next);
+    finish(f);
+}
+
+#[test]
 fn busy_account_owners_can_retry_the_same_exchange_ticket() {
     let f = DirectPeer::registered(false, Some(tuple(40)), false);
     let next = candidate(&f, 60, 240_000, "", "");
@@ -788,6 +815,9 @@ fn completed_timing_exchange_waits_for_target_lifecycle_before_releasing_candida
     let id = 23;
     expect_receipt(&f, next, id, Status::Ok, 2);
     let settled = poll(&f, next, id);
+    // SAFETY: The prepared owner remains allocated until the exchange is finalized.
+    let restage = unsafe { f.api.account_set_prepared_jitter.unwrap()(next, &tuple(80)) };
+    assert_eq!(restage, Status::Full);
 
     {
         // A legacy caller still holds the active account lease while cleanup is requested.
