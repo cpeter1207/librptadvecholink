@@ -76,7 +76,9 @@ coverage:
 		--output-path build/coverage/rust.json
 	$(PYTHON) tests/check_coverage.py build/coverage/rust.json
 
-platform-verify: test install-check package-check
+# Debian packaging runs the same full test target from a clean source copy.
+platform-verify: export DEB_BUILD_OPTIONS := $(filter-out nocheck,$(DEB_BUILD_OPTIONS))
+platform-verify: package-check
 
 quality: lint static-analysis docs
 
@@ -131,6 +133,7 @@ package-check:
 		tar -xf - -C build/package-source
 	chmod 0755 build/package-source/debian/rules
 	cd build/package-source && dpkg-buildpackage -us -uc -b
+	$(MAKE) -C build/package-source install-check
 	test -f $(DEBIAN_RUNTIME_DEB)
 	test -f $(DEBIAN_DEV_DEB)
 	rm -rf build/package-stage
