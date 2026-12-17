@@ -1,4 +1,4 @@
-//! Direct account timing exchanges. Only the serial QSO task touches its jitter context.
+//! Live account exchanges. Only the serial QSO task touches its jitter context.
 use super::*;
 use crate::ffi::{ExchangeReceipt, JitterTimingMs};
 use crate::transport::driver::PeerDriver;
@@ -354,8 +354,12 @@ pub(crate) unsafe extern "C" fn account_exchange_prepared(
     let (Some(old), Some(next), Some(active)) = (&ts.settings, &cs.settings, &ts.active) else {
         return Status::Invalid;
     };
-    // Only a direct account can stage managed timing, and that policy remains with the snapshot.
-    if old.timing.is_none() || next.timing.is_none() || old.requires_handoff(next) {
+    // Keep Direct's managed timing contract. Proxy retains its native default
+    // jitter; its unchanged transport can exchange only untouched timing.
+    let managed_timing = old.as_abi().transport.kind != 1;
+    let timing_compatible =
+        (old.timing.is_some(), next.timing.is_some()) == (managed_timing, managed_timing);
+    if !timing_compatible || old.requires_handoff(next) {
         return Status::Invalid;
     }
     let binding = active.binding.clone();

@@ -174,12 +174,18 @@ impl Harness {
     }
 
     pub(crate) async fn service(&mut self) {
+        self.service_before_reply(|| ()).await;
+    }
+
+    /// Observe an admitted command without racing delivery of its reply.
+    pub(crate) async fn service_before_reply(&mut self, before_reply: impl FnOnce()) {
         let command = self
             .owner
             .commands
             .recv()
             .await
             .expect("an admitted command");
+        before_reply();
         self.owner.command(command);
     }
 

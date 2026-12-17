@@ -1,3 +1,11 @@
+librptadvecholink (0.1.0~alpha4-1) unstable; urgency=medium
+
+  * Support reversible live policy updates for an unchanged standard EchoLink
+    Proxy session without restarting the account or dropping an active QSO.
+  * Keep the existing Direct timing contract and preserve ABI1 and SONAME1.
+
+ -- Codex <codex@localhost>  Thu, 17 Dec 2026 10:34:55 -0600
+
 librptadvecholink (0.1.0~alpha3-1) unstable; urgency=medium
 
   * Retain network ownership during controller-driven live timing changes.

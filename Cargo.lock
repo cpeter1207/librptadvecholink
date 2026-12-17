@@ -234,7 +234,7 @@ dependencies = [
 
 [[package]]
 name = "librptadvecholink"
-version = "0.1.0-alpha3"
+version = "0.1.0-alpha4"
 dependencies = [
  "arc-swap",
  "bytes",

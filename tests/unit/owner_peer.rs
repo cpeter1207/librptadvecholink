@@ -603,14 +603,15 @@ fn account_bridge_revalidates_accepted_work_before_publishing_a_qso() {
                 } else {
                     let reader = crate::owner::bridge(Arc::clone(&binding), output, stop, callback);
                     let network = async {
-                        harness.service().await;
-                        match case {
-                            2 => binding.live.store(false, Ordering::Release),
-                            3 => {
-                                stopping.send_replace(true);
-                            }
-                            _ => {}
-                        }
+                        harness
+                            .service_before_reply(|| match case {
+                                2 => binding.live.store(false, Ordering::Release),
+                                3 => {
+                                    stopping.send_replace(true);
+                                }
+                                _ => {}
+                            })
+                            .await;
                         drop(harness);
                     };
                     tokio::join!(reader, network);
@@ -683,10 +684,13 @@ fn dial_preserves_admission_timeout_and_post_reply_revalidation_failures() {
             let mut harness = retained.take().unwrap();
             let binding = Arc::clone(&binding);
             account.runtime.spawn(async move {
-                harness.service().await;
-                if case == 2 {
-                    binding.live.store(false, Ordering::Release);
-                }
+                harness
+                    .service_before_reply(|| {
+                        if case == 2 {
+                            binding.live.store(false, Ordering::Release);
+                        }
+                    })
+                    .await;
                 harness
             })
         });
