@@ -1218,3 +1218,84 @@ fn slow_directory_and_exclusive_reload_do_not_interrupt_another_real_account() {
         socket.shutdown(Shutdown::Both).unwrap();
     }
 }
+
+#[test]
+fn proxy_prepared_policy_exchange_is_reversible_without_reconnecting() {
+    let api = unsafe { &*rptadv_echolink::rptadv_echolink_descriptor_v1() };
+    let context = context::resource_context(api);
+    let _context = ContextOwner(api, context);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || registered(&listener));
+    let servers = [span("127.0.0.1")];
+    let mut config = settings("K1ABC-R", "Loopback", &servers, &[]);
+    config.transport.kind = 1;
+    config.transport.proxy_host = span("127.0.0.1");
+    config.transport.proxy_port = port;
+    config.station.status_message = span("Original metadata");
+    let account = prepare(api, context, &config);
+    assert_eq!(
+        unsafe { api.account_activate.unwrap()(account, None, ptr::null_mut()) },
+        Status::Ok
+    );
+    let mut socket = server.join().unwrap();
+    let attached = attach(api, context, account, false, None);
+    send_sdes(&mut socket, false);
+    let info = |socket: &mut TcpStream| loop {
+        let (kind, bytes) = receive(socket);
+        if kind == 5 && bytes.starts_with(b"oNDATA\r") {
+            break bytes;
+        }
+    };
+    assert_eq!(info(&mut socket), b"oNDATA\rOriginal metadata\0");
+    let initial_identity = identity(api, attached.qso);
+    config.station.status_message = span("Updated metadata");
+    let candidate = PreparedAccount(api, prepare(api, context, &config));
+    let poll = |other: &PreparedAccount, id| {
+        let mut result = Status::Pending;
+        let mut receipt = ExchangeReceipt::default();
+        assert!(wait(|| {
+            result = unsafe {
+                api.account_exchange_prepared.unwrap()(account, other.1, id, &mut receipt)
+            };
+            !matches!(result, Status::Pending | Status::Full)
+        }));
+        (result, receipt)
+    };
+    let (result, receipt) = poll(&candidate, 1);
+    assert_eq!(result, Status::Ok);
+    assert_eq!((receipt.attempt, receipt.outcome), (1, 2));
+    let generation = receipt.account_generation;
+    assert_ne!(generation, 0);
+    assert_eq!(info(&mut socket), b"oNDATA\rUpdated metadata\0");
+    assert_eq!(identity(api, attached.qso), initial_identity);
+
+    let (result, receipt) = poll(&candidate, 2);
+    assert_eq!(result, Status::Ok);
+    assert_eq!((receipt.attempt, receipt.outcome), (2, 2));
+    assert_eq!(receipt.account_generation, generation);
+    assert_eq!(info(&mut socket), b"oNDATA\rOriginal metadata\0");
+    assert_eq!(identity(api, attached.qso), initial_identity);
+    assert_eq!(
+        unsafe { api.account_stop.unwrap()(candidate.1) },
+        Status::Ok
+    );
+
+    let changed = PreparedAccount(api, prepare(api, context, &config));
+    let (result, _) = poll(&changed, 3);
+    assert_eq!(result, Status::Ok);
+    assert_eq!(info(&mut socket), b"oNDATA\rUpdated metadata\0");
+    socket.shutdown(Shutdown::Both).unwrap();
+    let mut health = AccountObservation {
+        struct_size: size_of::<AccountObservation>() as u32,
+        abi_version: 1,
+        ..Default::default()
+    };
+    assert!(wait(|| unsafe {
+        api.account_observe.unwrap()(account, &mut health) == Status::Ok && health.available == 0
+    }));
+    let (result, receipt) = poll(&changed, 4);
+    assert_eq!(result, Status::Closed);
+    assert_eq!(receipt.outcome, 0);
+    assert_eq!(health.generation, generation);
+}

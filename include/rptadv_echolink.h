@@ -405,7 +405,8 @@ struct rptadv_echolink_descriptor_v1 {
     /** Validate and stage the tuple on an unreserved dormant direct account. */
     rptadv_echolink_status (*account_set_prepared_jitter)(struct rptadv_echolink_account *,
         const struct rptadv_echolink_jitter_timing_ms *);
-    /** Begin or poll a direct timing exchange. Check descriptor ABI version 1, the
+    /** Begin or poll a same-transport live exchange. Direct requires staged timing;
+     * Proxy keeps its native jitter and must not stage timing. Check ABI version 1, the
      * RPTADV_ECHOLINK_DESCRIPTOR_TIMING_MIN_SIZE extent and both timing pointers first.
      * Supply a writable receipt with struct_size >= 32 and abi_version = 1.
      * Forward tickets range from 1 through UINT64_MAX-1 and must exceed the target's

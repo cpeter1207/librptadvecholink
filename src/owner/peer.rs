@@ -516,11 +516,10 @@ impl Serial {
         // A failed native update can leave a foreign provider indeterminate.
         // Its Rust client elides unchanged tuples. Such a no-op cannot establish
         // restoration after an error, so retain uncertainty through actual cleanup.
-        let applied = !(self.timing_uncertain && self.settings.timing == desired.timing)
-            && self
-                .receiver
-                .set_delays(desired.timing.expect("managed epoch"))
-                .is_ok();
+        let applied = desired.timing.is_none_or(|timing| {
+            !(self.timing_uncertain && self.settings.timing == desired.timing)
+                && self.receiver.set_delays(timing).is_ok()
+        });
         self.timing_uncertain = !applied;
         if applied {
             self.apply_policy(desired.clone());

@@ -40,7 +40,7 @@ impl JitterTimingMs {
         [self.minimum_ms, self.initial_ms, self.maximum_ms]
     }
 }
-/// Caller-sized receipt of an observed direct-account exchange.
+/// Caller-sized receipt of an observed live-account exchange.
 #[repr(C)]
 pub struct ExchangeReceipt {
     /// Caller-provided writable extent, at least 32 bytes.
