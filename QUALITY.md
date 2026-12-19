@@ -13,6 +13,10 @@ This is not live interoperability evidence.
 `make quality` runs formatting, Ruff, strict Clippy, Cppcheck, Doxygen and Rustdoc.
 `make test` runs Rust tests and the C lifecycle smoke program. `make coverage`
 requires all production Rust lines/branches on Debian 13 amd64; tests are excluded.
+The native amd64 platform gate runs the instrumented Rust suite once and stamps
+its inputs and report. The later coverage target and Debian package test step
+verify that evidence without repeating the Rust suite; C ABI, manifest and
+staged/package checks still run. Native arm64 runs the normal Rust suite once.
 `make platform-verify` adds staged installation and Debian package checks. The
 shared full PR gate runs native Debian 13 amd64 and arm64. Pushes run only
 format/lint/static checks, and releases validate previously gated main revisions.

@@ -623,3 +623,44 @@ fn timing_exchange_requires_the_same_resource_bearing_context() {
         unsafe { api.context_destroy.unwrap()(context) };
     }
 }
+
+#[test]
+fn timing_companion_prepares_and_destroys_a_dormant_account() {
+    use rptadv_echolink::{
+        TimedAccountConfig, TimingDescriptor, rptadv_echolink_timing_descriptor_v1,
+    };
+
+    // Both tables share this library's lifetime and context owner.
+    let base = unsafe { &*rptadv_echolink_descriptor_v1() };
+    let timing = unsafe { &*rptadv_echolink_timing_descriptor_v1() };
+    assert_eq!(timing.abi_version, 1);
+    assert_eq!(timing.struct_size as usize, size_of::<TimingDescriptor>());
+    let mut context = ptr::null_mut();
+    assert_eq!(
+        unsafe { base.context_create.unwrap()(&RuntimeConfig::default(), &mut context) },
+        Status::Ok
+    );
+    let mut config = TimedAccountConfig {
+        prefix: AccountConfig {
+            struct_size: size_of::<TimedAccountConfig>() as u32,
+            ..Default::default()
+        },
+        receive_silence_timeout_ms: 500,
+    };
+    let prepare = timing.account_prepare_timed.unwrap();
+    let mut account = ptr::null_mut();
+    assert_eq!(
+        unsafe { prepare(context, &config, ptr::null(), &mut account) },
+        Status::Ok
+    );
+    assert!(!account.is_null());
+    unsafe { base.account_destroy.unwrap()(account) };
+    account = ptr::null_mut();
+    config.receive_silence_timeout_ms = 0;
+    assert_eq!(
+        unsafe { prepare(context, &config, ptr::null(), &mut account) },
+        Status::Invalid
+    );
+    assert!(account.is_null());
+    unsafe { base.context_destroy.unwrap()(context) };
+}

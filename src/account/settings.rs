@@ -18,6 +18,7 @@ const _: () = assert!(!needs_drop::<AccountConfig>() && !needs_drop::<AccountSec
 #[derive(Clone)]
 pub struct PreparedSettings {
     pub(crate) timing: Option<crate::ffi::JitterTimingMs>,
+    pub(crate) receive_policy: super::ReceivePolicy,
     backing: Arc<AccountBacking>,
 }
 
@@ -87,6 +88,7 @@ impl PreparedSettings {
         owned.secrets.proxy_password = unsafe { owned.secret(secrets.proxy_password)? };
         let owned = Self {
             timing: None,
+            receive_policy: super::ReceivePolicy::LegacyObserved,
             backing: Arc::new(owned),
         };
         if owned.local_node().is_empty()
@@ -251,8 +253,10 @@ impl PreparedSettings {
 
     /// Identity, credentials or the active transport require an account handoff.
     /// Inactive Direct/Proxy fields are irrelevant; policy and metadata remain live.
+    /// An explicit evidence-kind switch needs new owners, not reinterpreted history.
     pub fn requires_handoff(&self, next: &Self) -> bool {
-        self.local_node() != next.local_node()
+        self.receive_policy.managed() != next.receive_policy.managed()
+            || self.local_node() != next.local_node()
             || self.callsign() != next.callsign()
             || self.backing.config.node_number != next.backing.config.node_number
             || self.directory_login().password != next.directory_login().password
@@ -302,6 +306,7 @@ impl PreparedSettings {
         let a = self.directory_login();
         let b = other.directory_login();
         policy(self) == policy(other)
+            && self.receive_policy == other.receive_policy
             && station(self) == station(other)
             && a.description == b.description
             && a.email == b.email

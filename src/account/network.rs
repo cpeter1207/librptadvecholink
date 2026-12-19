@@ -278,7 +278,8 @@ impl AccountNetwork {
             Duration::from_millis(policy.connect_timeout_ms.into()),
         )
         .ok_or(NetworkError::Invalid)?;
-        let coordinator = Coordinator::new(router).ok_or(NetworkError::Invalid)?;
+        let mut coordinator = Coordinator::new(router).ok_or(NetworkError::Invalid)?;
+        coordinator.set_receive_policy(settings.receive_policy);
         let directory = DirectoryControl::new(
             settings.directory_servers().map(str::to_owned).collect(),
             directory_policy(&settings),
@@ -1033,6 +1034,7 @@ impl Owner {
             refresh,
         );
         self.coordinator.router().update_policy(&settings);
+        self.coordinator.set_receive_policy(settings.receive_policy);
         self.snapshot.set_freshness(Duration::from_millis(
             settings.as_abi().policy.directory_freshness_ms.into(),
         ));

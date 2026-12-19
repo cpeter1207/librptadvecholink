@@ -10,6 +10,7 @@ use crate::{
     transport::{mailbox::Datagram, routing::PendingHandshake},
     wire::{Codec, ControlPacket, VoicePacket, WirePacket, parse_datagram},
 };
+use rptadv_jitter_client::Admission;
 use std::{net::IpAddr, time::Instant};
 
 /// One admitted datagram's result, copied before invoking any host step callback.
@@ -91,6 +92,8 @@ pub struct Receiver {
     selected: bool,
     ending: bool,
     highest_sequence: Option<u16>,
+    last_accepted_voice: Option<Instant>,
+    receive_policy: crate::account::ReceivePolicy,
     playout_deadline: Option<Instant>,
     stale_packets: u64,
     malformed_packets: u64,
@@ -110,6 +113,8 @@ impl Receiver {
             selected: false,
             ending: false,
             highest_sequence: None,
+            last_accepted_voice: None,
+            receive_policy: crate::account::ReceivePolicy::LegacyObserved,
             playout_deadline: None,
             stale_packets: 0,
             malformed_packets: 0,
@@ -124,10 +129,32 @@ impl Receiver {
         self.playout.set_delays(timing)
     }
 
+    // Duration-only updates preserve original arrival; mode changes replace owners.
+    pub(crate) fn set_receive_policy(&mut self, policy: crate::account::ReceivePolicy) {
+        self.receive_policy = policy;
+    }
+
+    #[cfg(test)]
+    fn accepted_voice_at(&self) -> Option<Instant> {
+        self.last_accepted_voice
+    }
+
+    fn receive_deadline(&self) -> Option<Instant> {
+        self.last_accepted_voice?
+            .checked_add(self.receive_policy.quiet())
+    }
+
     /// Copy only on this connection's serial owner, never from an audio callback.
     pub fn observe(&self, now: Instant) -> Result<Observation, MediaError> {
+        let mut session = self.qso.observe(now);
+        if self.receive_policy.managed() {
+            session.raw_receiving = self.qso.state() == QsoState::Connected
+                && self
+                    .receive_deadline()
+                    .is_some_and(|deadline| now < deadline);
+        }
         Ok(Observation {
-            session: self.qso.observe(now),
+            session,
             codec: self.codec(),
             selected: self.selected,
             retained_age_ms: self.pending.as_ref().map_or(0, |packet| {
@@ -365,29 +392,45 @@ impl Receiver {
             match self.playout.receive(voice, packet.packet.arrived())? {
                 Reception::Busy => {}
                 Reception::Invalid => return Err(MediaError::Contract),
-                Reception::Admitted(_) => {
-                    if self
-                        .highest_sequence
-                        .is_some_and(|last| (voice.sequence.wrapping_sub(last) as i16) < 0)
-                    {
-                        self.out_of_order_packets = self.out_of_order_packets.saturating_add(1);
-                    }
-                    if self
-                        .highest_sequence
-                        .is_none_or(|last| voice.sequence.wrapping_sub(last) as i16 > 0)
-                    {
-                        self.highest_sequence = Some(voice.sequence);
+                Reception::Admitted(admission) => {
+                    let managed = self.receive_policy.managed();
+                    let accepted = admission == Admission::Accepted;
+                    if !managed || accepted {
+                        if self
+                            .highest_sequence
+                            .is_some_and(|last| (voice.sequence.wrapping_sub(last) as i16) < 0)
+                        {
+                            self.out_of_order_packets = self.out_of_order_packets.saturating_add(1);
+                        }
+                        if self
+                            .highest_sequence
+                            .is_none_or(|last| voice.sequence.wrapping_sub(last) as i16 > 0)
+                        {
+                            self.highest_sequence = Some(voice.sequence);
+                        }
+                        let arrived = packet.packet.arrived();
+                        let advanced =
+                            accepted && self.last_accepted_voice.is_none_or(|last| arrived > last);
+                        if managed && advanced {
+                            self.last_accepted_voice = Some(arrived);
+                        }
+                        if (!managed || advanced) && !self.selected {
+                            self.selected = true;
+                            activity = Some(true);
+                        }
                     }
                     self.pending = None;
                     self.granted = false;
-                    if !self.selected {
-                        self.selected = true;
-                        activity = Some(true);
-                    }
                 }
             }
         }
-        if !self.qso.raw_receiving(now) && self.selected && !self.ending {
+        let burst_ended = if self.receive_policy.managed() {
+            self.receive_deadline()
+                .is_some_and(|deadline| now >= deadline)
+        } else {
+            !self.qso.raw_receiving(now)
+        };
+        if burst_ended && self.selected && !self.ending {
             self.playout.end();
             self.ending = true;
         }
@@ -400,7 +443,10 @@ impl Receiver {
         let source_drained = self.pending.is_none() && self.playout.drained();
         let drained = source_drained && product_drained;
         if self.selected {
-            match self.talker.report_drained(drained) {
+            match self
+                .talker
+                .report_receive(drained, self.last_accepted_voice)
+            {
                 Ok(()) | Err(OfferError::Full) => {}
                 // The account owner cannot arbitrate after transport loss.
                 // Its selected QSO still owns the exact downstream tail and
@@ -435,7 +481,12 @@ impl Receiver {
     pub fn deadline(&self, now: Instant) -> Option<Instant> {
         [
             self.qso.deadline(),
-            self.qso.receive_deadline(now),
+            if self.receive_policy.managed() {
+                self.receive_deadline()
+                    .filter(|deadline| !self.ending && *deadline > now)
+            } else {
+                self.qso.receive_deadline(now)
+            },
             self.playout_deadline,
         ]
         .into_iter()

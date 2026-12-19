@@ -113,6 +113,16 @@ struct rptadv_echolink_account_config_v1 {
     struct rptadv_echolink_policy_v1 policy; /**< Resolved policy. */
     struct rptadv_echolink_bytes_v1 aprs_server; /**< IPv4/DNS host:port; empty disables APRS. Proxy requires5199. */
 };
+/** Opt-in receive policy extending the complete v1 account configuration.
+ * Set prefix.struct_size to sizeof(this record) and prefix.abi_version to 1.
+ * Pass the complete record to the optional timing descriptor's prepare entry.
+ * The original prepare/reconfigure entries always use legacy timing and ignore
+ * bytes beyond the original account prefix, even if a larger record is supplied.
+ */
+struct rptadv_echolink_timed_account_config_v1 {
+    struct rptadv_echolink_account_config_v1 prefix; /**< Original account record. */
+    uint32_t receive_silence_timeout_ms; /**< Positive quiet interval from accepted original voice. */
+};
 /** Account-specific secrets, never printable. */
 struct rptadv_echolink_secrets_v1 {
     uint32_t struct_size; /**< Complete readable record size. */
@@ -431,6 +441,23 @@ struct rptadv_echolink_descriptor_v1 {
      sizeof(((struct rptadv_echolink_descriptor_v1 *)0)->account_exchange_prepared))
 /** Borrow the immutable table while the DSO remains loaded. */
 const struct rptadv_echolink_descriptor_v1 *rptadv_echolink_descriptor_v1(void);
+
+/** Optional receive timing companion, independent of the base ABI1 descriptor. */
+struct rptadv_echolink_timing_descriptor_v1 {
+    uint32_t struct_size; /**< Truthful complete readable table size. */
+    uint32_t abi_version; /**< One. */
+    /** Same dormant preparation contract, with explicit accepted-original timing.
+     * Use a context from the base descriptor loaded from this same DSO. */
+    rptadv_echolink_status (*account_prepare_timed)(struct rptadv_echolink_context *,
+        const struct rptadv_echolink_timed_account_config_v1 *,
+        const struct rptadv_echolink_secrets_v1 *, struct rptadv_echolink_account **);
+};
+/** Minimum readable extent for the optional receive timing prepare operation. */
+#define RPTADV_ECHOLINK_RECEIVE_TIMING_DESCRIPTOR_MIN_SIZE \
+    (offsetof(struct rptadv_echolink_timing_descriptor_v1, account_prepare_timed) + \
+     sizeof(((struct rptadv_echolink_timing_descriptor_v1 *)0)->account_prepare_timed))
+/** Resolve separately; absence means no timed preparation on this provider. */
+const struct rptadv_echolink_timing_descriptor_v1 *rptadv_echolink_timing_descriptor_v1(void);
 #ifdef __cplusplus
 }
 #endif
