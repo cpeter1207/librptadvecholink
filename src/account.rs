@@ -13,8 +13,27 @@ use std::{
     time::{Duration, Instant},
 };
 
-const UNKEY_AFTER: Duration = Duration::from_millis(320);
+const LEGACY_UNKEY_AFTER: Duration = Duration::from_millis(320);
 const RELEASE_AFTER: Duration = Duration::from_millis(800);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReceivePolicy {
+    LegacyObserved,
+    AcceptedOriginal(std::num::NonZeroU32),
+}
+
+impl ReceivePolicy {
+    pub(crate) fn managed(self) -> bool {
+        matches!(self, Self::AcceptedOriginal(_))
+    }
+
+    pub(crate) fn quiet(self) -> Duration {
+        match self {
+            Self::LegacyObserved => LEGACY_UNKEY_AFTER,
+            Self::AcceptedOriginal(ms) => Duration::from_millis(ms.get().into()),
+        }
+    }
+}
 
 /// Safe admission rejection, independent of controller policy after attachment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,6 +62,7 @@ pub enum Selection {
 struct Talker {
     identity: (u32, u64),
     last_packet: Instant,
+    last_accepted: Option<Instant>,
     keyed: bool,
 }
 
@@ -54,6 +74,7 @@ pub struct Account {
     peers: BTreeMap<u32, u64>,
     talker: Option<Talker>,
     suppressed: u64,
+    receive_policy: ReceivePolicy,
 }
 
 impl Account {
@@ -83,6 +104,7 @@ impl Account {
             peers: BTreeMap::new(),
             talker: None,
             suppressed: 0,
+            receive_policy: ReceivePolicy::LegacyObserved,
         })
     }
 
@@ -152,6 +174,21 @@ impl Account {
 
     /// Admit media only after the corresponding QSO has validated its packet.
     pub fn voice(&mut self, node: u32, generation: u64, now: Instant) -> Selection {
+        let selection = self.offer_voice(node, generation, now);
+        if let Some(talker) = self
+            .talker
+            .as_mut()
+            .filter(|_| selection == Selection::Selected)
+        {
+            // Legacy callers keyed on the granted offer, before jitter admission.
+            talker.last_packet = talker.last_packet.max(now);
+            talker.keyed = true;
+        }
+        selection
+    }
+
+    // Reservation is not accepted voice and must not renew a keyed talker.
+    fn offer_voice(&mut self, node: u32, generation: u64, now: Instant) -> Selection {
         if self.peers.get(&node) != Some(&generation) {
             return Selection::Ignored;
         }
@@ -160,36 +197,41 @@ impl Account {
                 self.suppressed = self.suppressed.saturating_add(1);
                 Selection::Suppressed
             }
-            Some(talker) => {
-                // Concurrent routing may deliver an older arrival after a newer one.
-                talker.last_packet = talker.last_packet.max(now);
-                talker.keyed = true;
-                Selection::Selected
-            }
+            Some(_) => Selection::Selected,
             None => {
                 self.talker = Some(Talker {
                     identity: (node, generation),
                     last_packet: now,
-                    keyed: true,
+                    last_accepted: None,
+                    keyed: false,
                 });
                 Selection::Selected
             }
         }
     }
 
-    /// Publish one final unkey only after both the 320 ms guard and accepted drain.
-    /// Ownership releases after 800 ms from the last selected packet and drain,
-    /// never 800 ms after unkey and never because a contender remains active.
+    fn accept_voice(&mut self, identity: (u32, u64), arrival: Instant) {
+        if let Some(talker) = self.talker.as_mut().filter(|talker| {
+            talker.identity == identity && talker.last_accepted.is_none_or(|last| arrival > last)
+        }) {
+            talker.last_packet = arrival;
+            talker.last_accepted = Some(arrival);
+            talker.keyed = true;
+        }
+    }
+
+    /// Release only after accepted voice has gone quiet and its finite tail has drained.
+    /// Reserve ownership for at least 800 ms, but never retire a still-keyed talker.
     pub fn poll(&mut self, now: Instant, drained: bool) -> Option<(u32, u64)> {
         let talker = self.talker.as_mut()?;
         let quiet = now.saturating_duration_since(talker.last_packet);
-        let unkey = if drained && quiet >= UNKEY_AFTER && talker.keyed {
+        let unkey = if drained && quiet >= self.receive_policy.quiet() && talker.keyed {
             talker.keyed = false;
             Some(talker.identity)
         } else {
             None
         };
-        if drained && quiet >= RELEASE_AFTER {
+        if drained && quiet >= RELEASE_AFTER && !talker.keyed {
             self.talker = None;
         }
         unkey
@@ -221,4 +263,45 @@ fn matches(pattern: &str, text: &str) -> bool {
         }
     }
     pattern[p..].iter().all(|byte| *byte == b'*')
+}
+
+#[cfg(test)]
+mod receive_acceptance_tests {
+    use super::*;
+
+    #[test]
+    fn stale_reports_do_not_renew_and_a_long_watchdog_keeps_the_drained_selection() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut directory = DirectorySnapshot::new(Duration::from_secs(30));
+        directory
+            .update(b"@@@\n1\nK1ABC-R\nStation\n1\n192.0.2.1\n+++\n", start)
+            .unwrap();
+        let mut account = Account::new(1, vec![], vec![]).unwrap();
+        account.receive_policy =
+            ReceivePolicy::AcceptedOriginal(std::num::NonZeroU32::new(1000).unwrap());
+        account
+            .admit(
+                &directory,
+                "K1ABC-R",
+                "192.0.2.1".parse().unwrap(),
+                1,
+                start,
+            )
+            .unwrap();
+        account.accept_voice((1, 1), at(1));
+        assert!(!account.receiving());
+        assert_eq!(account.offer_voice(1, 1, at(10)), Selection::Selected);
+        account.accept_voice((1, 2), at(20));
+        assert!(!account.receiving());
+        account.accept_voice((1, 1), at(10));
+        account.accept_voice((1, 1), at(5));
+        account.accept_voice((1, 2), at(500));
+        assert_eq!(account.poll(at(810), true), None);
+        assert!(account.receiving());
+        assert_eq!(account.selected(), Some((1, 1)));
+        assert_eq!(account.poll(at(1010), true), Some((1, 1)));
+        assert_eq!(account.selected(), None);
+        assert_eq!(account.poll(at(1011), true), None);
+    }
 }

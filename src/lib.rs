@@ -160,6 +160,33 @@ unsafe extern "C" fn account_prepare(
     secrets: *const AccountSecrets,
     output: *mut *mut ffi::Account,
 ) -> Status {
+    unsafe {
+        account_prepare_with(context, output, |resources| {
+            prepare_settings(config, secrets, resources)
+        })
+    }
+}
+
+unsafe extern "C" fn account_prepare_timed(
+    context: *mut ffi::Context,
+    config: *const TimedAccountConfig,
+    secrets: *const AccountSecrets,
+    output: *mut *mut ffi::Account,
+) -> Status {
+    unsafe {
+        account_prepare_with(context, output, |resources| {
+            prepare_timed_settings(config, secrets, resources)
+        })
+    }
+}
+
+type PreparedAccount = Result<Option<Arc<account::settings::PreparedSettings>>, Status>;
+
+unsafe fn account_prepare_with(
+    context: *mut ffi::Context,
+    output: *mut *mut ffi::Account,
+    prepare: impl FnOnce(bool) -> PreparedAccount,
+) -> Status {
     // SAFETY: caller owns writable output when it is nonnull.
     let Some(output) = (unsafe { output.as_mut() }) else {
         return Status::Invalid;
@@ -171,7 +198,7 @@ unsafe extern "C" fn account_prepare(
     };
     // Preparation owns configuration and credentials but performs no socket/login
     // operation. Activation/network capability remains separate and unpublished.
-    let settings = match unsafe { prepare_settings(config, secrets, context.resources.is_some()) } {
+    let settings = match prepare(context.resources.is_some()) {
         Ok(settings) => settings,
         Err(status) => return status,
     };
@@ -184,13 +211,82 @@ unsafe extern "C" fn account_prepare(
     Status::Ok
 }
 
-/// Copy a complete candidate before any account lifecycle or network side effect.
+/// Explicit opt-in timing record accepted only by the companion's prepare operation.
+#[repr(C)]
+pub struct TimedAccountConfig {
+    /// The complete legacy fields; struct_size describes this whole timed record.
+    pub prefix: AccountConfig,
+    /// Positive quiet interval from the most recent accepted original voice.
+    pub receive_silence_timeout_ms: u32,
+}
+
+type PrepareTimed = unsafe extern "C" fn(
+    *mut ffi::Context,
+    *const TimedAccountConfig,
+    *const AccountSecrets,
+    *mut *mut ffi::Account,
+) -> Status;
+
+/// Optional receive-timing extension; it does not add a base descriptor flag.
+#[repr(C)]
+pub struct TimingDescriptor {
+    /// Truthful readable extent of this optional table.
+    pub struct_size: u32,
+    /// Independent companion version (one).
+    pub abi_version: u32,
+    /// Prepare a dormant timed account with a base context from this same DSO.
+    pub account_prepare_timed: Option<PrepareTimed>,
+}
+
+static TIMING_DESCRIPTOR: TimingDescriptor = TimingDescriptor {
+    struct_size: size_of::<TimingDescriptor>() as u32,
+    abi_version: 1,
+    account_prepare_timed: Some(account_prepare_timed),
+};
+
+/// Borrow the optional receive-timing table while this same DSO remains loaded.
+#[unsafe(no_mangle)]
+pub extern "C" fn rptadv_echolink_timing_descriptor_v1() -> *const TimingDescriptor {
+    &TIMING_DESCRIPTOR
+}
+
+/// Prepare the legacy sized prefix. Future bytes are ignored, not a mode switch.
 unsafe fn prepare_settings(
     config: *const AccountConfig,
     secrets: *const AccountSecrets,
     resources: bool,
-) -> Result<Option<Arc<account::settings::PreparedSettings>>, Status> {
+) -> PreparedAccount {
     let config = unsafe { record(config) }.ok_or(Status::Invalid)?;
+    unsafe {
+        prepare_settings_with(
+            config,
+            secrets,
+            resources,
+            account::ReceivePolicy::LegacyObserved,
+        )
+    }
+}
+
+unsafe fn prepare_timed_settings(
+    config: *const TimedAccountConfig,
+    secrets: *const AccountSecrets,
+    resources: bool,
+) -> PreparedAccount {
+    // SAFETY: the caller provides the complete sized record identified by this entry.
+    let config = unsafe { record(config) }.ok_or(Status::Invalid)?;
+    let policy = std::num::NonZeroU32::new(config.receive_silence_timeout_ms)
+        .map(account::ReceivePolicy::AcceptedOriginal)
+        .ok_or(Status::Invalid)?;
+    unsafe { prepare_settings_with(&config.prefix, secrets, resources, policy) }
+}
+
+/// Copy a complete candidate before any account lifecycle or network side effect.
+unsafe fn prepare_settings_with(
+    config: &AccountConfig,
+    secrets: *const AccountSecrets,
+    resources: bool,
+    policy: account::ReceivePolicy,
+) -> PreparedAccount {
     if config.abi_version != 1 || config.enabled > 1 {
         return Err(Status::Invalid);
     }
@@ -201,6 +297,77 @@ unsafe fn prepare_settings(
         return Err(Status::Unsupported);
     }
     let secrets = unsafe { record(secrets) }.ok_or(Status::Invalid)?;
-    unsafe { account::settings::PreparedSettings::copy(config, secrets) }
-        .map(|settings| Some(Arc::new(settings)))
+    unsafe { account::settings::PreparedSettings::copy(config, secrets) }.map(|mut settings| {
+        settings.receive_policy = policy;
+        Some(Arc::new(settings))
+    })
+}
+
+#[cfg(test)]
+mod receive_silence_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_prefix_and_timed_extension_are_distinct_prepared_policies() {
+        use crate::settings_fixture::{secrets, settings, span};
+        use std::{num::NonZeroU32, time::Duration};
+
+        assert_eq!(std::mem::offset_of!(TimedAccountConfig, prefix), 0);
+        assert_eq!(
+            std::mem::offset_of!(TimedAccountConfig, receive_silence_timeout_ms),
+            size_of::<AccountConfig>()
+        );
+        let servers = [span("directory.example.invalid:5200")];
+        let fixture = || settings("K1ABC-R", "Site", &servers, &[]);
+        let secrets = secrets("fixture-directory-password");
+        let legacy = unsafe { prepare_settings(&fixture(), &secrets, true) }
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            legacy.receive_policy,
+            account::ReceivePolicy::LegacyObserved
+        );
+        assert_eq!(legacy.receive_policy.quiet(), Duration::from_millis(320));
+        let mut extended = TimedAccountConfig {
+            prefix: fixture(),
+            receive_silence_timeout_ms: 500,
+        };
+        extended.prefix.struct_size = size_of::<TimedAccountConfig>() as u32;
+        // Oversized inputs to the original entry remain unconditionally legacy.
+        for size in [
+            size_of::<AccountConfig>() + 1,
+            size_of::<TimedAccountConfig>() - 1,
+            size_of::<TimedAccountConfig>(),
+        ] {
+            extended.prefix.struct_size = size as u32;
+            let long_legacy = unsafe { prepare_settings(&extended.prefix, &secrets, true) }
+                .unwrap()
+                .unwrap();
+            assert!(legacy.same_network_policy(&long_legacy));
+        }
+        let prepare = |configured: &TimedAccountConfig| unsafe {
+            prepare_timed_settings(configured, &secrets, true)
+        };
+        let default = prepare(&extended).unwrap().unwrap();
+        assert!(legacy.requires_handoff(&default));
+        assert!(!legacy.same_network_policy(&default));
+
+        extended.receive_silence_timeout_ms = 680;
+        let custom = prepare(&extended).unwrap().unwrap();
+        for (prepared, interval) in [(&default, 500), (&custom, 680)] {
+            assert_eq!(
+                prepared.receive_policy,
+                account::ReceivePolicy::AcceptedOriginal(NonZeroU32::new(interval).unwrap())
+            );
+        }
+        assert!(!default.requires_handoff(&custom));
+        assert!(!default.same_network_policy(&custom));
+        assert!(custom.same_network_policy(&custom));
+
+        extended.receive_silence_timeout_ms = 0;
+        assert!(matches!(prepare(&extended), Err(Status::Invalid)));
+        extended.receive_silence_timeout_ms = 500;
+        extended.prefix.struct_size = size_of::<AccountConfig>() as u32 + 1;
+        assert!(matches!(prepare(&extended), Err(Status::Invalid)));
+    }
 }

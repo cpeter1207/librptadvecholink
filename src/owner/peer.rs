@@ -216,6 +216,7 @@ pub(crate) unsafe extern "C" fn peer_attach(
     )
     .expect("admission validated generation and timers");
     let mut receiver = Receiver::new(qso_state, playout, codecs, prepared.talker);
+    receiver.set_receive_policy(settings.receive_policy);
     let initial_action = prepared
         .initial
         .as_ref()
@@ -538,6 +539,7 @@ impl Serial {
                 .reconfigure(policy.receive_gain_db, timers(policy))
                 .and_then(|_| self.encoder.set_gain(policy.transmit_gain_db))
                 .expect("prepared finite gains and positive timers");
+            self.receiver.set_receive_policy(settings.receive_policy);
             self.settings = settings;
             if information_changed && self.receiver.state() == QsoState::Connected {
                 self.queue_information();

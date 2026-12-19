@@ -1,6 +1,6 @@
 //! Bounded cross-peer talker requests; protocol and PCM owners never wait for a grant.
 
-use super::{RELEASE_AFTER, Selection, UNKEY_AFTER};
+use super::{RELEASE_AFTER, ReceivePolicy, Selection};
 use crate::transport::{driver::Control, routing::Router};
 use std::{
     sync::{
@@ -26,6 +26,7 @@ enum Command {
     Drain {
         endpoint: Arc<Endpoint>,
         drained: bool,
+        accepted_voice: Option<Instant>,
     },
 }
 
@@ -46,7 +47,7 @@ pub struct TalkerPort {
     endpoint: Arc<Endpoint>,
     sender: mpsc::Sender<Command>,
     pending: Option<oneshot::Receiver<Selection>>,
-    last_drain: Option<bool>,
+    last_drain: Option<(bool, Option<Instant>)>,
     overflows: Arc<AtomicU64>,
 }
 
@@ -100,15 +101,25 @@ impl TalkerPort {
     /// Report combined pending-packet, jitter-output AND product-ring drainage.
     /// Retry Full; duplicate successfully submitted state needs no new queue credit.
     pub fn report_drained(&mut self, drained: bool) -> Result<(), OfferError> {
+        self.report_receive(drained, None)
+    }
+
+    pub(crate) fn report_receive(
+        &mut self,
+        drained: bool,
+        accepted_voice: Option<Instant>,
+    ) -> Result<(), OfferError> {
         if self.pending.is_some() {
             return Err(OfferError::Busy);
         }
-        if self.last_drain != Some(drained) {
+        let observation = (drained, accepted_voice);
+        if self.last_drain != Some(observation) {
             self.submit(Command::Drain {
                 endpoint: Arc::clone(&self.endpoint),
                 drained,
+                accepted_voice,
             })?;
-            self.last_drain = Some(drained);
+            self.last_drain = Some(observation);
         }
         Ok(())
     }
@@ -144,6 +155,11 @@ impl Coordinator {
             drained: true,
             overflows: Arc::new(AtomicU64::new(0)),
         })
+    }
+
+    // Called by the account owner at creation or a compatible in-place update.
+    pub(crate) fn set_receive_policy(&mut self, policy: ReceivePolicy) {
+        self.router.account.receive_policy = policy;
     }
 
     /// Borrow routing on its same serialized owner for admission/dial/datagram operations.
@@ -182,7 +198,12 @@ impl Coordinator {
                     return true;
                 }
                 let (node, generation) = endpoint.identity;
-                let selection = self.router.account.voice(node, generation, arrived);
+                let account = &mut self.router.account;
+                let selection = if account.receive_policy.managed() {
+                    account.offer_voice(node, generation, arrived)
+                } else {
+                    account.voice(node, generation, arrived)
+                };
                 if selection == Selection::Selected {
                     // Fence accepted-but-not-yet-admitted PCM before the grant is observable.
                     self.drained = false;
@@ -192,13 +213,20 @@ impl Coordinator {
                 let _ = reply.send(selection);
                 endpoint.wake.wake();
             }
-            Command::Drain { endpoint, drained } => {
+            Command::Drain {
+                endpoint,
+                drained,
+                accepted_voice,
+            } => {
                 if self
                     .selected
                     .as_ref()
                     .is_some_and(|selected| Arc::ptr_eq(selected, &endpoint))
                 {
                     self.drained = drained;
+                    if let Some(arrival) = accepted_voice {
+                        self.router.account.accept_voice(endpoint.identity, arrival);
+                    }
                 }
             }
         }
@@ -232,7 +260,7 @@ impl Coordinator {
     pub fn deadline(&self, now: Instant) -> Option<Instant> {
         let talker = self.router.account.talker.as_ref()?;
         let deadline = talker.last_packet.checked_add(if talker.keyed {
-            UNKEY_AFTER
+            self.router.account.receive_policy.quiet()
         } else {
             RELEASE_AFTER
         })?;

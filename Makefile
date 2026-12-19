@@ -32,10 +32,13 @@ DEBIAN_MULTIARCH = $(shell dpkg-architecture -qDEB_HOST_MULTIARCH)
 DEBIAN_RUNTIME_DEB := build/librptadvecholink1_$(DEBIAN_VERSION)_$(DEBIAN_ARCH).deb
 DEBIAN_DEV_DEB := build/librptadvecholink-dev_$(DEBIAN_VERSION)_$(DEBIAN_ARCH).deb
 STAGE := build/stage
+COVERAGE_TOOLCHAIN ?= nightly-2025-02-20
+COVERAGE_REPORT := build/coverage/rust.json
+export ECHO_RUST_REPORT
 
 SONAME_RUSTFLAGS = $(RUSTFLAGS) -C link-arg=-Wl,-soname,$(LIBRARY_BASENAME).so.$(SOVERSION)
 
-.PHONY: all quality lint static-analysis docs rustdoc test coverage platform-verify install install-check package-check debian-package-check release-packages dist clean FORCE
+.PHONY: all quality lint static-analysis docs rustdoc test coverage coverage-generate platform-verify install install-check package-check debian-package-check release-packages dist clean FORCE
 
 all: $(LIBRARY_VERSIONED) $(LIBRARY_SONAME) $(LIBRARY_LINK)
 
@@ -62,23 +65,41 @@ $(PC_FILE): $(PC_TEMPLATE) FORCE | build
 
 test: all
 	$(PYTHON) tests/test_debian_manifest.py
-	$(CARGO) test --all-targets --locked
+	set -eu; if test -z "$(ECHO_RUST_REPORT)"; then \
+		$(CARGO) test --all-targets --locked; \
+	else \
+		$(PYTHON) tests/coverage_stamp.py verify "$(COVERAGE_TOOLCHAIN)" "$(ECHO_RUST_REPORT)" "$(RPTADV_CODEC_DIR)"; \
+		$(PYTHON) tests/check_coverage.py "$(ECHO_RUST_REPORT)"; \
+	fi
 	$(MAKE) $(SMOKE_BINARY)
-	LD_LIBRARY_PATH="$(CURDIR)/build:$${LD_LIBRARY_PATH}" ./$(SMOKE_BINARY)
+	LD_LIBRARY_PATH="$(CURDIR)/build:$$LD_LIBRARY_PATH" ./$(SMOKE_BINARY)
 
-# Released native dependencies use Debian's multiarch directory. A parent image's
-# codec-only staging prefix does not contain the separate jitter adapter.
-test coverage: export RPTADV_CODEC_DIR := /usr/lib/$(DEBIAN_MULTIARCH)
+# Use released Debian native providers for both execution and evidence.
+test coverage coverage-generate: export RPTADV_CODEC_DIR := /usr/lib/$(DEBIAN_MULTIARCH)
+
+coverage-generate:
+	mkdir -p build/coverage
+	rm -f $(COVERAGE_REPORT) build/coverage/native-evidence.json
+	set -eu; inputs=$$($(PYTHON) tests/coverage_stamp.py inputs "$(COVERAGE_TOOLCHAIN)" "$(COVERAGE_REPORT)" "$(RPTADV_CODEC_DIR)"); \
+		$(CARGO) +$(COVERAGE_TOOLCHAIN) llvm-cov --locked --all-targets --branch --json \
+			--output-path "$(COVERAGE_REPORT)"; \
+		$(PYTHON) tests/check_coverage.py "$(COVERAGE_REPORT)"; \
+		$(PYTHON) tests/coverage_stamp.py record "$(COVERAGE_TOOLCHAIN)" "$(COVERAGE_REPORT)" "$(RPTADV_CODEC_DIR)" "$$inputs"
 
 coverage:
-	mkdir -p build/coverage
-	$(CARGO) +nightly-2025-02-20 llvm-cov --all-targets --branch --json \
-		--output-path build/coverage/rust.json
-	$(PYTHON) tests/check_coverage.py build/coverage/rust.json
+	$(PYTHON) tests/coverage_stamp.py verify "$(COVERAGE_TOOLCHAIN)" "$(COVERAGE_REPORT)" "$(RPTADV_CODEC_DIR)"
+	$(PYTHON) tests/check_coverage.py "$(COVERAGE_REPORT)"
 
-# Debian packaging runs the same full test target from a clean source copy.
+# AMD64's instrumented suite is its sole Rust test run. Debian still runs
+# manifest/C checks, then staged and extracted-package ABI checks; ARM runs
+# the normal uninstrumented Rust suite via Debian packaging.
 platform-verify: export DEB_BUILD_OPTIONS := $(filter-out nocheck,$(DEB_BUILD_OPTIONS))
+ifeq ($(DEBIAN_ARCH),amd64)
+platform-verify: coverage-generate
+	$(MAKE) ECHO_RUST_REPORT="$(abspath $(COVERAGE_REPORT))" package-check
+else
 platform-verify: package-check
+endif
 
 quality: lint static-analysis docs
 

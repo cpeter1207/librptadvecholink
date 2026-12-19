@@ -1,3 +1,12 @@
+librptadvecholink (0.1.0~alpha5-1) unstable; urgency=medium
+
+  * Add an optional sized companion for managed receive preparation, with
+    an explicit positive quiet interval anchored to accepted original voice.
+  * Preserve legacy observation timing and sized-record handling, ABI1 and
+    SONAME1. Validate the timed configuration separately before any activation.
+
+ -- Codex <codex@localhost>  Fri, 18 Dec 2026 20:15:30 -0600
+
 librptadvecholink (0.1.0~alpha4-1) unstable; urgency=medium
 
   * Support reversible live policy updates for an unchanged standard EchoLink

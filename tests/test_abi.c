@@ -21,6 +21,13 @@ _Static_assert(offsetof(struct rptadv_echolink_account_config_v1, aprs_server) =
                "APRS endpoint appends without moving existing account fields");
 _Static_assert(sizeof(struct rptadv_echolink_account_config_v1) == 360,
                "complete account configuration extent");
+_Static_assert(offsetof(struct rptadv_echolink_timed_account_config_v1, prefix) == 0,
+               "timed configuration begins with the unchanged legacy prefix");
+_Static_assert(offsetof(struct rptadv_echolink_timed_account_config_v1,
+                        receive_silence_timeout_ms) == 360,
+               "timed configuration appends a single duration");
+_Static_assert(sizeof(struct rptadv_echolink_timed_account_config_v1) == 368,
+               "timed configuration preserves native tail alignment");
 
 _Static_assert(offsetof(struct rptadv_echolink_event_v1, taken) == 32,
                "incoming ownership acknowledgement layout");
@@ -90,6 +97,48 @@ int main(int argc, char **argv)
     assert(api->account_apply_prepared != NULL);
     assert(api->account_apply_prepared(account, prepared) == RPTADV_ECHOLINK_OK);
     assert(api->account_apply_prepared(account, prepared) == RPTADV_ECHOLINK_OK);
+
+    /* Old readers ignore appended bytes and accept all complete legacy prefixes. */
+    struct sized_account {
+        struct rptadv_echolink_timed_account_config_v1 timed;
+        uint64_t unrecognized_tail;
+    } extended = {.unrecognized_tail = UINT64_C(0xabcddcbaff00ff00)};
+    extended.timed.prefix.abi_version = 1;
+    const uint32_t sizes[] = {360, 361, 367, 368, sizeof(extended)};
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+        extended.timed.prefix.struct_size = sizes[i];
+        struct rptadv_echolink_account *legacy = NULL;
+        assert(api->account_prepare(context, &extended.timed.prefix, NULL, &legacy) ==
+               RPTADV_ECHOLINK_OK);
+        assert(legacy != NULL);
+        assert(extended.unrecognized_tail == UINT64_C(0xabcddcbaff00ff00));
+        api->account_destroy(legacy);
+    }
+
+    const struct rptadv_echolink_timing_descriptor_v1 *timing =
+        rptadv_echolink_timing_descriptor_v1();
+    assert(timing != NULL && timing->abi_version == 1);
+    assert(timing->struct_size >= RPTADV_ECHOLINK_RECEIVE_TIMING_DESCRIPTOR_MIN_SIZE);
+    assert(timing->account_prepare_timed != NULL);
+    extended.timed.prefix.struct_size = sizeof(extended.timed);
+    const uint32_t intervals[] = {500, 680, 0};
+    for (size_t i = 0; i < sizeof(intervals) / sizeof(intervals[0]); i++) {
+        extended.timed.receive_silence_timeout_ms = intervals[i];
+        struct rptadv_echolink_account *timed = NULL;
+        const rptadv_echolink_status status =
+            timing->account_prepare_timed(context, &extended.timed, NULL, &timed);
+        if (intervals[i] == 0) {
+            assert(status == RPTADV_ECHOLINK_INVALID && timed == NULL);
+        } else {
+            assert(status == RPTADV_ECHOLINK_OK && timed != NULL);
+            api->account_destroy(timed);
+        }
+    }
+    extended.timed.prefix.struct_size = 367;
+    extended.timed.receive_silence_timeout_ms = 500;
+    struct rptadv_echolink_account *partial = NULL;
+    assert(timing->account_prepare_timed(context, &extended.timed, NULL, &partial) ==
+           RPTADV_ECHOLINK_INVALID && partial == NULL);
     api->context_destroy(context);
     assert(api->account_stop(account) == RPTADV_ECHOLINK_OK);
     api->account_destroy(account);
